@@ -1,0 +1,3731 @@
+-- ============================================
+-- TN Hub - WindUI 骨架 v2.6
+-- 作者: Tianyilian
+-- ============================================
+
+-- ===== 0. 容器与旧残留清理 =====
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local containers = {}
+local function addContainer(c)
+    if not c then return end
+    for _, existing in ipairs(containers) do
+        if existing == c then return end
+    end
+    table.insert(containers, c)
+end
+
+addContainer(PlayerGui)
+pcall(function() addContainer(game:GetService("CoreGui")) end)
+if gethui then
+    pcall(function() addContainer(gethui()) end)
+end
+
+for _, container in ipairs(containers) do
+    pcall(function()
+        local oldFloat = container:FindFirstChild("TN_Hub_FloatButton")
+        if oldFloat then oldFloat:Destroy() end
+        local oldFly = container:FindFirstChild("TN_Hub_FlightPanel")
+        if oldFly then oldFly:Destroy() end
+        local oldEsp = container:FindFirstChild("TN_Hub_ESP")
+        if oldEsp then oldEsp:Destroy() end
+    end)
+end
+
+local SESSION_ID = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
+_G.TNHub_Session = SESSION_ID
+
+-- ===== 1. 加载 WindUI =====
+local WINDUI_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
+
+local ok, WindUI = pcall(function()
+    local src
+    if type(request) == "function" then
+        local resp = request({ Url = WINDUI_URL, Method = "GET" })
+        src = type(resp) == "table" and resp.Body or resp
+    else
+        src = game:HttpGet(WINDUI_URL)
+    end
+    return loadstring(src)()
+end)
+
+if not ok or not WindUI then
+    warn("[TN Hub] WindUI 加载失败: " .. tostring(WindUI))
+    return
+end
+
+-- ===== 2. 自定义主题：黑底白字 + 绿色开启 =====
+WindUI:AddTheme({
+    Name = "TN_Black",
+    Accent = Color3.fromHex("#22C55E"),
+    Dialog = Color3.fromHex("#18181b"),
+    Outline = Color3.fromHex("#FFFFFF"),
+    Text = Color3.fromHex("#FFFFFF"),
+    Placeholder = Color3.fromHex("#999999"),
+    Background = Color3.fromHex("#0e0e10"),
+    Button = Color3.fromHex("#3f3f46"),
+    Icon = Color3.fromHex("#a1a1aa"),
+    Toggle = Color3.fromHex("#22C55E"),
+    ToggleBar = Color3.fromHex("#D4D4D8"),
+})
+WindUI:SetTheme("TN_Black")
+
+-- ===== 3. 创建窗口（保持注入后自动打开） =====
+local Window = WindUI:CreateWindow({
+    Title = "TN Hub",
+    Icon = "",
+    Author = "by Tianyilian",
+    Folder = "TNHub",
+    Size = UDim2.fromOffset(560, 600),
+    Transparent = false,
+    Theme = "TN_Black",
+    Resizable = true,
+    SideBarWidth = 180,
+    ToggleKey = Enum.KeyCode.G,
+    OpenButton = {
+        Enabled = false,
+    },
+})
+
+-- ===== 3.5 自动保存配置：建立 WindUI 配置（所有开关用 Flag 注册到这里） =====
+local tnAutoConfig = nil
+local tnAutoConfigHadSavedFile = false
+local tnRequestConfigSave = nil
+local function createTnAutoConfig()
+    local okCfg, cfg = pcall(function()
+        if type(Window) == "table" and type(Window.ConfigManager) == "table"
+           and type(Window.ConfigManager.CreateConfig) == "function" then
+            return Window.ConfigManager:CreateConfig("TN_AutoSave", true)
+        end
+    end)
+    if okCfg and type(cfg) == "table" then
+        tnAutoConfig = cfg
+        -- 在 WindUI 約 0.5 秒後自動 Load 之前，先記住這次啟動是否已有舊配置
+        pcall(function()
+            if type(isfile) == "function" and type(cfg.Path) == "string" and isfile(cfg.Path) then
+                tnAutoConfigHadSavedFile = true
+            end
+        end)
+        return cfg
+    end
+    warn("[TN Hub][自動保存] 無法建立配置文件（執行器可能不支援 writefile 或在 Studio 中執行）")
+    return nil
+end
+createTnAutoConfig()
+
+-- ===== 4. 创建 Tab =====
+local TabMain     = Window:Tab({ Title = "主要功能", Icon = "home" })
+local TabQuick    = Window:Tab({ Title = "快速攻擊", Icon = "zap" })
+local TabFov      = Window:Tab({ Title = "FOV",      Icon = "focus" })
+local TabVisual   = Window:Tab({ Title = "ESP",      Icon = "eye" })
+local TabMisc     = Window:Tab({ Title = "杂项",     Icon = "list" })
+local TabSettings = Window:Tab({ Title = "设置",     Icon = "settings" })
+
+-- ===== 5. 快速攻击核心逻辑 =====
+local Net = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net")
+local RegisterAttack = Net:WaitForChild("RE/RegisterAttack")
+local RegisterHit = Net:WaitForChild("RE/RegisterHit")
+
+local fastAttackEnabled = false
+local FAST_ATTACK_DELAY = 0.08
+local ATTACK_RANGE_DEFAULT = 200
+local ATTACK_RANGE_MIN = 50
+local ATTACK_RANGE_MAX = 1000
+local attackRangeValue = ATTACK_RANGE_DEFAULT
+local fastAttackLastLog = 0
+
+local function clampAttackRange(v)
+    v = math.floor(tonumber(v) or ATTACK_RANGE_DEFAULT)
+    if v < ATTACK_RANGE_MIN then v = ATTACK_RANGE_MIN end
+    if v > ATTACK_RANGE_MAX then v = ATTACK_RANGE_MAX end
+    return v
+end
+
+attackRangeValue = clampAttackRange(attackRangeValue)
+
+-- 取得模型包圍盒（由模型內所有 BasePart 算出），用來把「人偶的體積」算進攻擊範圍
+local function getFastAttackModelBox(model)
+    local ok, boxCF, boxSize = pcall(function()
+        return model:GetBoundingBox()
+    end)
+    if ok and boxCF and boxSize then
+        return boxCF, boxSize
+    end
+    return nil, nil
+end
+
+-- 自己到模型包圍盒「最近表面」的距離；人偶越大，這個距離會比到中心的距離小越多，等於用體積放大範圍
+local function distanceToFastAttackBox(myPos, model)
+    local boxCF, boxSize = getFastAttackModelBox(model)
+    if not boxCF or not boxSize then return nil end
+    local rel = boxCF:PointToObjectSpace(myPos)
+    local half = boxSize * 0.5
+    local dx = math.max(math.abs(rel.X) - half.X, 0)
+    local dy = math.max(math.abs(rel.Y) - half.Y, 0)
+    local dz = math.max(math.abs(rel.Z) - half.Z, 0)
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+-- 找目標模型上離自己最近的 BasePart 當命中部件；只用 Root 的話，大型人偶的中心會比身體邊緣遠很多
+local function getNearestFastAttackPart(model, myPos, fallback)
+    local bestPart, bestDist = nil, math.huge
+
+    local function consider(part)
+        if not part or not part:IsA("BasePart") then return end
+        local dist = (part.Position - myPos).Magnitude
+        if dist < bestDist then
+            bestDist = dist
+            bestPart = part
+        end
+    end
+
+    -- 先找模型直屬的 BasePart（身體、四肢），找不到再往子孫層找
+    for _, d in ipairs(model:GetChildren()) do
+        consider(d)
+    end
+    if not bestPart then
+        for _, d in ipairs(model:GetDescendants()) do
+            consider(d)
+        end
+    end
+    if not bestPart then
+        return fallback, fallback and (fallback.Position - myPos).Magnitude or math.huge
+    end
+    return bestPart, bestDist
+end
+
+local function getNearbyEnemies()
+    local enemies = {}
+    local char = LocalPlayer.Character
+    local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return enemies, nil, nil end
+    local myPos = myRoot.Position
+
+    local function scan(folder)
+        if not folder then return end
+        for _, obj in ipairs(folder:GetChildren()) do
+            if obj ~= char then
+                local hum = obj:FindFirstChildOfClass("Humanoid")
+                local root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Head")
+                if hum and hum.Health > 0 and root then
+                    local centerDist = (myPos - root.Position).Magnitude
+                    -- 以模型體積（包圍盒最近表面）算距離；取不到包圍盒時退回中心距離
+                    local boxDist = distanceToFastAttackBox(myPos, obj)
+                    local dist = boxDist or centerDist
+                    if dist <= attackRangeValue then
+                        local hitPart = getNearestFastAttackPart(obj, myPos, root)
+                        table.insert(enemies, {
+                            Model = obj,
+                            Root = root,
+                            HitPart = hitPart,
+                            Dist = dist,
+                            CenterDist = centerDist,
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    scan(workspace:FindFirstChild("Enemies"))
+    scan(workspace:FindFirstChild("Characters"))
+
+    local nearest = nil
+    for _, e in ipairs(enemies) do
+        if not nearest or e.Dist < nearest.Dist then
+            nearest = e
+        end
+    end
+
+    return enemies, nearest and nearest.HitPart or nil, nearest
+end
+
+local function executeFastAttack()
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+
+    local enemies, nearestPart, nearest = getNearbyEnemies()
+
+    pcall(function()
+        RegisterAttack:FireServer(FAST_ATTACK_DELAY)
+    end)
+
+    if nearestPart and #enemies > 0 then
+        local bladeHits = {}
+        for _, e in ipairs(enemies) do
+            table.insert(bladeHits, e.HitPart or e.Root)
+        end
+
+        pcall(function()
+            RegisterHit:FireServer(nearestPart, bladeHits)
+        end)
+    end
+
+    local leftClickRemote = tool:FindFirstChild("LeftClickRemote")
+    if leftClickRemote then
+        local direction
+        if nearestPart then
+            direction = (nearestPart.Position - char:GetPivot().Position).Unit
+        else
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            direction = hrp and hrp.CFrame.LookVector or Vector3.new(0, 0, -1)
+        end
+        pcall(function()
+            leftClickRemote:FireServer(direction, 1)
+        end)
+    end
+
+    -- 每秒印一次目前範圍與最近目標，方便和人偶實測的最大距離對照
+    local nowLog = os.clock()
+    if nowLog - fastAttackLastLog >= 1 then
+        fastAttackLastLog = nowLog
+        if nearest then
+            print(
+                "[TN Hub][快速攻擊] 範圍:", attackRangeValue,
+                "目標數:", #enemies,
+                "最近表面:", string.format("%.1fm", nearest.Dist),
+                "最近中心:", string.format("%.1fm", nearest.CenterDist),
+                "目標:", nearest.Model.Name,
+                "命中部件:", nearest.HitPart and nearest.HitPart.Name or "無"
+            )
+        else
+            print("[TN Hub][快速攻擊] 範圍:", attackRangeValue, "範圍內沒有目標")
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        if fastAttackEnabled then
+            pcall(executeFastAttack)
+        end
+        task.wait(FAST_ATTACK_DELAY)
+    end
+end)
+
+-- ===== 6. 主要功能 Tab 里的控件 =====
+TabMain:Divider()
+
+-- ===== 6.1 快速攻擊 Tab 的控件（快速攻击开关、龍炮m1攻擊） =====
+TabQuick:Divider()
+
+local fastAttackToggle = TabQuick:Toggle({
+    Title = "快速攻击开关",
+    Desc = "拳法、刀快速攻击开关",
+    Value = false,
+    Flag = "fast_attack",
+    Callback = function(state)
+        fastAttackEnabled = state
+        print("[TN Hub] 快速攻击开关 ->", state, "範圍:", attackRangeValue)
+    end,
+})
+
+-- ===== 6.5 飞行功能与 Kiyo 风格飞行控制面板 =====
+
+local FLY_MIN_SPEED = 1
+local FLY_MAX_SPEED = 10000
+local flySpeed = 50
+local flyActive = false
+local flyCharacter = nil
+local flyHumanoid = nil
+local flyRoot = nil
+local flyAttachment = nil
+local flyLV = nil
+local flyAO = nil
+local flyConn = nil
+local flyControls = nil
+local flyLockedTracks = {}
+local flyAnimate = nil
+
+local flyPanelGui = nil
+local flyPanelFrame = nil
+local flySpeedBox = nil
+local flyStartBtn = nil
+local flyHideBtn = nil
+local flyCloseBtn = nil
+local flyBodyFrame = nil
+local flyToggleBtn = nil
+local flyPanelHidden = false
+
+local function clampFlySpeed(v)
+    v = math.floor(tonumber(v) or 50)
+    if v < FLY_MIN_SPEED then v = FLY_MIN_SPEED end
+    if v > FLY_MAX_SPEED then v = FLY_MAX_SPEED end
+    return v
+end
+
+flySpeed = clampFlySpeed(flySpeed)
+
+local function getFlyControls()
+    if flyControls then return flyControls end
+    pcall(function()
+        local PlayerModule = require(LocalPlayer.PlayerScripts:WaitForChild("PlayerModule", 5))
+        flyControls = PlayerModule:GetControls()
+    end)
+    return flyControls
+end
+
+local function clearFlyPhysics()
+    if flyAttachment and flyAttachment.Parent then
+        flyAttachment:Destroy()
+    end
+    flyAttachment = nil
+    flyLV = nil
+    flyAO = nil
+end
+
+local function lockFlyPose()
+    if not flyHumanoid or not flyCharacter then return end
+    flyAnimate = flyCharacter:FindFirstChild("Animate")
+    if flyAnimate then
+        flyAnimate.Disabled = true
+    end
+    flyLockedTracks = {}
+    for _, track in ipairs(flyHumanoid:GetPlayingAnimationTracks()) do
+        pcall(function() track:AdjustSpeed(0) end)
+        table.insert(flyLockedTracks, track)
+    end
+end
+
+local function unlockFlyPose()
+    for _, track in ipairs(flyLockedTracks) do
+        if track then
+            pcall(function() track:AdjustSpeed(1) end)
+        end
+    end
+    flyLockedTracks = {}
+    if flyAnimate then
+        pcall(function() flyAnimate.Disabled = false end)
+        flyAnimate = nil
+    elseif flyCharacter then
+        local a = flyCharacter:FindFirstChild("Animate")
+        if a then a.Disabled = false end
+    end
+end
+
+local function keepFlyPoseLocked()
+    if not flyActive or not flyHumanoid then return end
+    for _, track in ipairs(flyHumanoid:GetPlayingAnimationTracks()) do
+        if track.Speed ~= 0 then
+            pcall(function() track:AdjustSpeed(0) end)
+        end
+    end
+end
+
+local function setupFlyPhysics()
+    flyCharacter = LocalPlayer.Character
+    if not flyCharacter then return false end
+    flyHumanoid = flyCharacter:FindFirstChildOfClass("Humanoid")
+    flyRoot = flyCharacter:FindFirstChild("HumanoidRootPart")
+    if not flyHumanoid or not flyRoot then return false end
+
+    clearFlyPhysics()
+    lockFlyPose()
+    flyHumanoid.PlatformStand = true
+
+    flyAttachment = Instance.new("Attachment")
+    flyAttachment.Parent = flyRoot
+
+    flyLV = Instance.new("LinearVelocity")
+    flyLV.MaxForce = 9e9
+    flyLV.VectorVelocity = Vector3.zero
+    flyLV.Attachment0 = flyAttachment
+    flyLV.RelativeTo = Enum.ActuatorRelativeTo.World
+    flyLV.Parent = flyAttachment
+
+    flyAO = Instance.new("AlignOrientation")
+    flyAO.MaxTorque = 9e9
+    flyAO.Responsiveness = 200
+    flyAO.Mode = Enum.OrientationAlignmentMode.OneAttachment
+    flyAO.Attachment0 = flyAttachment
+    flyAO.Parent = flyAttachment
+
+    return true
+end
+
+local function bindFlyLoop()
+    if flyConn then return end
+    local controls = getFlyControls()
+    flyConn = RunService.RenderStepped:Connect(function()
+        if not flyActive or not flyRoot or not flyLV or not flyAO or not workspace.CurrentCamera then
+            return
+        end
+        keepFlyPoseLocked()
+
+        local cam = workspace.CurrentCamera
+        local moveVector = controls and controls:GetMoveVector() or Vector3.zero
+        local direction = Vector3.zero
+
+        if moveVector.Magnitude > 0 then
+            local raw = (cam.CFrame.LookVector * -moveVector.Z) + (cam.CFrame.RightVector * moveVector.X)
+            if raw.Magnitude > 0.001 then
+                direction = raw.Unit
+            end
+        end
+
+        if direction.Magnitude > 0 then
+            local exactSpeed = math.floor(flySpeed * 1000) / 1000
+            local target = direction * exactSpeed
+            flyLV.VectorVelocity = target
+            flyRoot.AssemblyLinearVelocity = target
+        else
+            flyLV.VectorVelocity = Vector3.zero
+            flyRoot.AssemblyLinearVelocity = Vector3.zero
+        end
+
+        flyAO.CFrame = cam.CFrame
+    end)
+end
+
+local function updateFlyStartBtn()
+    if not flyStartBtn then return end
+    if flyActive then
+        flyStartBtn.Text = "停止"
+        flyStartBtn.BackgroundColor3 = Color3.fromHex("#22C55E")
+        flyStartBtn.TextColor3 = Color3.fromHex("#0e0e10")
+    else
+        flyStartBtn.Text = "開始"
+        flyStartBtn.BackgroundColor3 = Color3.fromHex("#3f3f46")
+        flyStartBtn.TextColor3 = Color3.fromHex("#FFFFFF")
+    end
+end
+
+local function setFlySpeed(v)
+    flySpeed = clampFlySpeed(v)
+    if flySpeedBox then flySpeedBox.Text = tostring(flySpeed) end
+    if type(tnRequestConfigSave) == "function" then
+        pcall(tnRequestConfigSave)
+    end
+end
+
+local function stopFly()
+    if not flyActive and not flyConn and not flyAttachment then return end
+    flyActive = false
+    if flyConn then
+        flyConn:Disconnect()
+        flyConn = nil
+    end
+    if flyHumanoid then
+        pcall(function() flyHumanoid.PlatformStand = false end)
+    end
+    clearFlyPhysics()
+    unlockFlyPose()
+    updateFlyStartBtn()
+end
+
+local function startFly()
+    if flyActive then return end
+    if not setupFlyPhysics() then return end
+    flyActive = true
+    bindFlyLoop()
+    updateFlyStartBtn()
+end
+
+local function applyFlyPanelHiddenState()
+    if not flyPanelFrame or not flyPanelFrame.Parent then return end
+    local PANEL_W = 210
+    local HEADER_H = 28
+    local BODY_H = 62
+
+    if flyPanelHidden then
+        flyPanelFrame.Size = UDim2.new(0, PANEL_W, 0, HEADER_H)
+        if flyBodyFrame then flyBodyFrame.Visible = false end
+        if flyCloseBtn then flyCloseBtn.Visible = false end
+        if flyHideBtn then
+            flyHideBtn.Text = "顯示"
+            flyHideBtn.Position = UDim2.new(1, -45, 0, 0)
+            flyHideBtn.Size = UDim2.new(0, 45, 1, 0)
+        end
+    else
+        flyPanelFrame.Size = UDim2.new(0, PANEL_W, 0, HEADER_H + BODY_H)
+        if flyBodyFrame then flyBodyFrame.Visible = true end
+        if flyCloseBtn then flyCloseBtn.Visible = true end
+        if flyHideBtn then
+            flyHideBtn.Text = "隱藏"
+            flyHideBtn.Position = UDim2.new(1, -90, 0, 0)
+            flyHideBtn.Size = UDim2.new(0, 45, 1, 0)
+        end
+    end
+end
+
+local function destroyFlyPanel()
+    stopFly()
+    if flyPanelGui and flyPanelGui.Parent then
+        flyPanelGui:Destroy()
+    end
+    flyPanelGui = nil
+    flyPanelFrame = nil
+    flySpeedBox = nil
+    flyStartBtn = nil
+    flyHideBtn = nil
+    flyCloseBtn = nil
+    flyBodyFrame = nil
+    flyPanelHidden = false
+end
+
+local function buildFlyPanel()
+    if flyPanelGui and flyPanelGui.Parent then return end
+
+    local PANEL_W = 210
+    local HEADER_H = 28
+    local BODY_H = 62
+    -- 生成位置：對齊畫面左側「任務」標記的位置 (螢幕比例座標，面板中心對準該點)
+    -- 0.282 = 約畫面寬度 28.2% 處，0.38 = 約畫面高度 38% 處
+    local SPAWN_SCALE_X = 0.282
+    local SPAWN_SCALE_Y = 0.38
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "TN_Hub_FlightPanel"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 998
+    gui.Parent = PlayerGui
+
+    local frame = Instance.new("Frame")
+    frame.Name = "FlightFrame"
+    frame.Size = UDim2.new(0, PANEL_W, 0, HEADER_H + BODY_H)
+    frame.Position = UDim2.new(
+        SPAWN_SCALE_X, -PANEL_W / 2,
+        SPAWN_SCALE_Y, -(HEADER_H + BODY_H) / 2
+    )
+    frame.BackgroundColor3 = Color3.fromHex("#0e0e10")
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 2
+    stroke.Color = Color3.fromHex("#1f2a1f")
+    stroke.Parent = frame
+
+    -- 顶部标题列
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, HEADER_H)
+    header.BackgroundColor3 = Color3.fromHex("#18181b")
+    header.BorderSizePixel = 0
+    header.Parent = frame
+
+    local hCorner = Instance.new("UICorner")
+    hCorner.CornerRadius = UDim.new(0, 6)
+    hCorner.Parent = header
+
+    -- 可拖动的 TN fly 标题区
+    local titleArea = Instance.new("TextButton")
+    titleArea.Name = "TitleArea"
+    titleArea.Size = UDim2.new(0, 115, 1, 0)
+    titleArea.Position = UDim2.new(0, 0, 0, 0)
+    titleArea.BackgroundTransparency = 1
+    titleArea.Text = "TN fly"
+    titleArea.TextColor3 = Color3.fromHex("#FFFFFF")
+    titleArea.TextSize = 15
+    titleArea.Font = Enum.Font.SourceSansBold
+    titleArea.AutoButtonColor = false
+    titleArea.Parent = header
+
+    local titlePad = Instance.new("UIPadding")
+    titlePad.PaddingLeft = UDim.new(0, 10)
+    titlePad.Parent = titleArea
+
+    -- 隱藏/顯示
+    local hideBtn = Instance.new("TextButton")
+    hideBtn.Name = "HideBtn"
+    hideBtn.Size = UDim2.new(0, 45, 1, 0)
+    hideBtn.Position = UDim2.new(1, -90, 0, 0)
+    hideBtn.BackgroundColor3 = Color3.fromHex("#3f3f46")
+    hideBtn.Text = "隱藏"
+    hideBtn.TextColor3 = Color3.fromHex("#FFFFFF")
+    hideBtn.TextSize = 13
+    hideBtn.Font = Enum.Font.SourceSansBold
+    hideBtn.AutoButtonColor = false
+    hideBtn.Parent = header
+
+    -- 關閉
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Name = "CloseBtn"
+    closeBtn.Size = UDim2.new(0, 45, 1, 0)
+    closeBtn.Position = UDim2.new(1, -45, 0, 0)
+    closeBtn.BackgroundColor3 = Color3.fromHex("#DC2626")
+    closeBtn.Text = "關閉"
+    closeBtn.TextColor3 = Color3.fromHex("#FFFFFF")
+    closeBtn.TextSize = 13
+    closeBtn.Font = Enum.Font.SourceSansBold
+    closeBtn.AutoButtonColor = false
+    closeBtn.Parent = header
+
+    -- 内容区
+    local body = Instance.new("Frame")
+    body.Name = "Body"
+    body.Size = UDim2.new(1, 0, 0, BODY_H)
+    body.Position = UDim2.new(0, 0, 0, HEADER_H)
+    body.BackgroundTransparency = 1
+    body.Parent = frame
+
+    local function makeBtn(text, pos, size, bg)
+        local b = Instance.new("TextButton")
+        b.Size = size
+        b.Position = pos
+        b.BackgroundColor3 = Color3.fromHex(bg)
+        b.Text = text
+        b.TextColor3 = Color3.fromHex("#FFFFFF")
+        b.TextSize = 13
+        b.Font = Enum.Font.SourceSansBold
+        b.AutoButtonColor = false
+        b.Parent = body
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 5)
+        c.Parent = b
+        return b
+    end
+
+    local accelBtn = makeBtn("加速", UDim2.new(0, 6, 0, 4), UDim2.new(0, 48, 0, 25), "#3f3f46")
+    local decelBtn = makeBtn("減速", UDim2.new(0, 6, 0, 33), UDim2.new(0, 48, 0, 25), "#3f3f46")
+    local plus5Btn = makeBtn("+5", UDim2.new(0, 58, 0, 4), UDim2.new(0, 48, 0, 25), "#3f3f46")
+    local minus5Btn = makeBtn("-5", UDim2.new(0, 58, 0, 33), UDim2.new(0, 48, 0, 25), "#3f3f46")
+
+    local speedBox = Instance.new("TextBox")
+    speedBox.Size = UDim2.new(0, 94, 0, 25)
+    speedBox.Position = UDim2.new(0, 110, 0, 4)
+    speedBox.BackgroundColor3 = Color3.fromHex("#18181b")
+    speedBox.Text = tostring(flySpeed)
+    speedBox.TextColor3 = Color3.fromHex("#FFFFFF")
+    speedBox.TextSize = 14
+    speedBox.Font = Enum.Font.SourceSansBold
+    speedBox.ClearTextOnFocus = false
+    speedBox.PlaceholderText = "1-10000"
+    speedBox.Parent = body
+
+    local sbCorner = Instance.new("UICorner")
+    sbCorner.CornerRadius = UDim.new(0, 5)
+    sbCorner.Parent = speedBox
+
+    local startBtn = makeBtn("開始", UDim2.new(0, 110, 0, 33), UDim2.new(0, 94, 0, 25), "#3f3f46")
+
+    -- 拖动标题区：按住移动超过 2px 立即拖动，无提示
+    local pressing = false
+    local dragging = false
+    local startInputPos = nil
+    local startFramePos = nil
+    local MOVE_THRESHOLD = 2
+
+    titleArea.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+           and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+
+        pressing = true
+        dragging = false
+        startInputPos = input.Position
+        startFramePos = frame.Position
+
+        local ended = false
+        local endedConn
+
+        local function finish()
+            if ended then return end
+            ended = true
+            pressing = false
+            dragging = false
+            if endedConn then
+                endedConn:Disconnect()
+                endedConn = nil
+            end
+        end
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                finish()
+            end
+        end)
+
+        endedConn = UIS.InputEnded:Connect(function(endInput)
+            if endInput == input then
+                finish()
+            end
+        end)
+    end)
+
+    UIS.InputChanged:Connect(function(input)
+        if not pressing then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement
+           and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        if not startInputPos or not startFramePos then return end
+
+        local delta = input.Position - startInputPos
+        if not dragging and delta.Magnitude > MOVE_THRESHOLD then
+            dragging = true
+        end
+
+        if dragging then
+            frame.Position = UDim2.new(
+                startFramePos.X.Scale, startFramePos.X.Offset + delta.X,
+                startFramePos.Y.Scale, startFramePos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    -- 加速/减速：按住连续 ±1
+    local holdConn = nil
+    local function stopHold()
+        if holdConn then
+            holdConn:Disconnect()
+            holdConn = nil
+        end
+    end
+
+    local function startHold(delta)
+        stopHold()
+        setFlySpeed(flySpeed + delta)
+        holdConn = RunService.Heartbeat:Connect(function()
+            if not flyPanelGui or not flyPanelGui.Parent then
+                stopHold()
+                return
+            end
+            setFlySpeed(flySpeed + delta)
+        end)
+    end
+
+    accelBtn.MouseButton1Down:Connect(function() startHold(1) end)
+    accelBtn.MouseButton1Up:Connect(stopHold)
+    accelBtn.MouseLeave:Connect(stopHold)
+
+    decelBtn.MouseButton1Down:Connect(function() startHold(-1) end)
+    decelBtn.MouseButton1Up:Connect(stopHold)
+    decelBtn.MouseLeave:Connect(stopHold)
+
+    plus5Btn.MouseButton1Click:Connect(function()
+        setFlySpeed(flySpeed + 5)
+    end)
+
+    minus5Btn.MouseButton1Click:Connect(function()
+        setFlySpeed(flySpeed - 5)
+    end)
+
+    speedBox.FocusLost:Connect(function()
+        local v = tonumber(speedBox.Text)
+        if v then
+            setFlySpeed(v)
+        else
+            speedBox.Text = tostring(flySpeed)
+        end
+    end)
+
+    startBtn.MouseButton1Click:Connect(function()
+        if flyActive then
+            stopFly()
+        else
+            startFly()
+        end
+    end)
+
+    hideBtn.MouseButton1Click:Connect(function()
+        flyPanelHidden = not flyPanelHidden
+        applyFlyPanelHiddenState()
+    end)
+
+    closeBtn.MouseButton1Click:Connect(function()
+        destroyFlyPanel()
+        if flyToggleBtn and type(flyToggleBtn.Set) == "function" then
+            pcall(function() flyToggleBtn:Set(false) end)
+        end
+    end)
+
+    flyPanelGui = gui
+    flyPanelFrame = frame
+    flySpeedBox = speedBox
+    flyStartBtn = startBtn
+    flyHideBtn = hideBtn
+    flyCloseBtn = closeBtn
+    flyBodyFrame = body
+    flyPanelHidden = false
+
+    updateFlyStartBtn()
+    applyFlyPanelHiddenState()
+end
+
+flyToggleBtn = TabMain:Toggle({
+    Title = "飛行",
+    Desc = "開啟後加載飛行控制面板",
+    Value = false,
+    Flag = "fly",
+    Callback = function(state)
+        if state then
+            buildFlyPanel()
+        else
+            destroyFlyPanel()
+        end
+        if type(tnRequestConfigSave) == "function" then
+            pcall(tnRequestConfigSave)
+        end
+        print("[TN Hub] 飛行 ->", state)
+    end,
+})
+
+-- ===== 6.6 速度限制解除（加速邏輯：持續把 WalkSpeed 設成輸入值） =====
+
+local SPEED_LIMIT_INPUT_X = 112   -- 輸入框距離標題左側的像素 (6 個中文字約 102px + 間距)
+local SPEED_LIMIT_INPUT_W = 96
+local SPEED_LIMIT_INPUT_H = 24
+local SPEED_LIMIT_MIN = 50
+local SPEED_LIMIT_MAX = 500
+local SPEED_LIMIT_DEFAULT = 50
+
+local speedLimitEnabled = false
+local speedLimitValue = SPEED_LIMIT_DEFAULT
+local speedLimitConn = nil
+local speedLimitPropConn = nil
+local speedLimitWatchedHum = nil
+local speedLimitSavedWalkSpeed = nil
+local speedLimitLastLog = 0
+local speedLimitResetCount = 0
+
+local function clampSpeedLimit(v)
+    v = math.floor(tonumber(v) or SPEED_LIMIT_DEFAULT)
+    if v < SPEED_LIMIT_MIN then v = SPEED_LIMIT_MIN end
+    if v > SPEED_LIMIT_MAX then v = SPEED_LIMIT_MAX end
+    return v
+end
+
+local function getSpeedHumanoid()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health > 0 then
+        return hum
+    end
+    return nil
+end
+
+-- 遊戲自己的角色控制器會一直改 WalkSpeed，所以用兩層防護：
+-- 1) RenderStepped 每幀寫一次 (在物理模擬前執行，比 Heartbeat 更早、贏過遊戲在 Heartbeat 之後的重設)
+-- 2) 監聽 WalkSpeed 屬性變更，一被改掉就馬上寫回 (角色重生後自動重新監聽新 Humanoid)
+local function watchSpeedHumanoid(hum)
+    if speedLimitWatchedHum == hum then return end
+    if speedLimitPropConn then
+        speedLimitPropConn:Disconnect()
+        speedLimitPropConn = nil
+    end
+    speedLimitWatchedHum = hum
+    if hum then
+        speedLimitPropConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+            if speedLimitEnabled and hum.WalkSpeed ~= speedLimitValue then
+                speedLimitResetCount = speedLimitResetCount + 1
+                hum.WalkSpeed = speedLimitValue
+            end
+        end)
+    end
+end
+
+local function applySpeedLimit()
+    if not speedLimitEnabled then return end
+    local hum = getSpeedHumanoid()
+    if not hum then return end
+    watchSpeedHumanoid(hum)
+    local before = hum.WalkSpeed
+    if before ~= speedLimitValue then
+        hum.WalkSpeed = speedLimitValue
+    end
+
+    -- 測試用除錯輸出：每秒印一次，看遊戲有沒有在我們寫入之間把 WalkSpeed 改回去
+    local now = os.clock()
+    if now - speedLimitLastLog >= 1 then
+        speedLimitLastLog = now
+        print(
+            "[TN Hub][速度] 目標:", speedLimitValue,
+            "寫入前讀到:", before,
+            "寫入後:", hum.WalkSpeed,
+            "被外部改掉次數:", speedLimitResetCount
+        )
+    end
+end
+
+local function stopSpeedLimit()
+    speedLimitEnabled = false
+    if speedLimitConn then
+        speedLimitConn:Disconnect()
+        speedLimitConn = nil
+    end
+    if speedLimitPropConn then
+        speedLimitPropConn:Disconnect()
+        speedLimitPropConn = nil
+    end
+    speedLimitWatchedHum = nil
+    local hum = getSpeedHumanoid()
+    if hum and speedLimitSavedWalkSpeed then
+        hum.WalkSpeed = speedLimitSavedWalkSpeed
+    end
+    speedLimitSavedWalkSpeed = nil
+end
+
+local function startSpeedLimit()
+    if speedLimitEnabled then return end
+    speedLimitEnabled = true
+    speedLimitLastLog = 0
+    speedLimitResetCount = 0
+    local hum = getSpeedHumanoid()
+    speedLimitSavedWalkSpeed = hum and hum.WalkSpeed or 16
+    applySpeedLimit()
+    speedLimitConn = RunService.RenderStepped:Connect(applySpeedLimit)
+    print("[TN Hub][速度] 開始加速 -> 目標 WalkSpeed:", speedLimitValue, "原本:", speedLimitSavedWalkSpeed)
+end
+
+local speedLimitToggle = TabMain:Toggle({
+    Title = "速度限制解除",
+    Desc = "更改速度上限",
+    Value = false,
+    Flag = "speed_limit",
+    Callback = function(state)
+        if state then
+            startSpeedLimit()
+        else
+            stopSpeedLimit()
+        end
+        print("[TN Hub] 速度限制解除 ->", state, "速度:", speedLimitValue)
+    end,
+})
+
+local speedLimitBox = nil
+
+-- 把輸入框掛在「速度限制解除」標題文字旁邊 (WindUI 的 Toggle 沒有內建行內輸入欄，所以自己接在標題標籤底下)
+local function attachSpeedLimitInput()
+    local okAttach, err = pcall(function()
+        local frameObj = type(speedLimitToggle) == "table" and speedLimitToggle.ToggleFrame or nil
+        local ui = type(frameObj) == "table" and frameObj.UIElements or nil
+        local titleLabel = ui and ui.Title
+
+        -- 備用：如果 UIElements.Title 抓不到，就在卡片裡用文字找標題
+        if not titleLabel then
+            local mainCard = ui and ui.Main
+            if mainCard then
+                for _, d in ipairs(mainCard:GetDescendants()) do
+                    if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text == "速度限制解除" then
+                        titleLabel = d
+                        break
+                    end
+                end
+            end
+        end
+        if not titleLabel or not titleLabel.Parent then return end
+        if speedLimitBox and speedLimitBox.Parent then return end
+
+        local box = Instance.new("TextBox")
+        box.Name = "SpeedLimitInput"
+        box.Size = UDim2.fromOffset(SPEED_LIMIT_INPUT_W, SPEED_LIMIT_INPUT_H)
+        box.Position = UDim2.new(0, SPEED_LIMIT_INPUT_X, 0.5, 0)
+        box.AnchorPoint = Vector2.new(0, 0.5)
+        box.BackgroundColor3 = Color3.fromHex("#18181b")
+        box.BorderSizePixel = 0
+        box.Text = ""
+        box.PlaceholderText = "輸入50~500"
+        box.PlaceholderColor3 = Color3.fromHex("#999999")
+        box.TextColor3 = Color3.fromHex("#FFFFFF")
+        box.TextSize = 14
+        box.Font = Enum.Font.SourceSansBold
+        box.ClearTextOnFocus = false
+        box.TextXAlignment = Enum.TextXAlignment.Center
+        box.ZIndex = 20
+        box.Parent = titleLabel
+
+        local boxCorner = Instance.new("UICorner")
+        boxCorner.CornerRadius = UDim.new(0, 5)
+        boxCorner.Parent = box
+
+        local boxStroke = Instance.new("UIStroke")
+        boxStroke.Thickness = 1.5
+        boxStroke.Color = Color3.fromHex("#1f2a1f")
+        boxStroke.Parent = box
+
+        -- 只允許輸入數字，其他字元自動濾掉
+        box:GetPropertyChangedSignal("Text"):Connect(function()
+            local filtered = (string.gsub(box.Text, "[^%d]", ""))
+            if filtered ~= box.Text then
+                box.Text = filtered
+            end
+        end)
+
+        -- 失去焦點時讀取數值：無效就還原成目前值，超出 50~500 就夾回範圍
+        box.FocusLost:Connect(function()
+            local v = tonumber(box.Text)
+            if v then
+                speedLimitValue = clampSpeedLimit(v)
+            end
+            box.Text = tostring(speedLimitValue)
+            applySpeedLimit()
+            print("[TN Hub] 速度限制輸入框 ->", speedLimitValue)
+        end)
+
+        speedLimitBox = box
+    end)
+
+    if not okAttach then
+        warn("[TN Hub] 速度限制輸入框建立失敗: " .. tostring(err))
+    end
+end
+
+attachSpeedLimitInput()
+
+-- ===== 6.7 解除跳躍高度限制（以 JumpPower 實作，持續維持在輸入值） =====
+-- 作法和 6.6 速度限制解除相同，但跳躍多一個 UseJumpPower 模式：
+-- 開啟時強制 UseJumpPower = true 並持續把 JumpPower 設成輸入值；關閉時還原原始三個屬性。
+
+local JUMP_LIMIT_INPUT_X = 148   -- 標題「解除跳躍高度限制」有 8 個中文字，比速度標題長，往右移避免和文字重疊
+local JUMP_LIMIT_INPUT_W = 96
+local JUMP_LIMIT_INPUT_H = 24
+local JUMP_LIMIT_MIN = 50
+local JUMP_LIMIT_MAX = 500
+local JUMP_LIMIT_DEFAULT = 50
+
+local jumpLimitEnabled = false
+local jumpLimitValue = JUMP_LIMIT_DEFAULT
+local jumpLimitConn = nil
+local jumpLimitPropConns = {}
+local jumpLimitWatchedHum = nil
+local jumpLimitSavedUseJumpPower = nil
+local jumpLimitSavedJumpPower = nil
+local jumpLimitSavedJumpHeight = nil
+local jumpLimitLastLog = 0
+local jumpLimitResetCount = 0
+
+local function clampJumpLimit(v)
+    v = math.floor(tonumber(v) or JUMP_LIMIT_DEFAULT)
+    if v < JUMP_LIMIT_MIN then v = JUMP_LIMIT_MIN end
+    if v > JUMP_LIMIT_MAX then v = JUMP_LIMIT_MAX end
+    return v
+end
+
+local function getJumpHumanoid()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health > 0 then
+        return hum
+    end
+    return nil
+end
+
+local function clearJumpWatchers()
+    for _, conn in ipairs(jumpLimitPropConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    jumpLimitPropConns = {}
+    jumpLimitWatchedHum = nil
+end
+
+-- 遊戲如果把 JumpPower 或 UseJumpPower 改回去，立刻同步修正
+local function watchJumpHumanoid(hum)
+    if jumpLimitWatchedHum == hum then return end
+    clearJumpWatchers()
+    jumpLimitWatchedHum = hum
+    if not hum then return end
+
+    local function onJumpPropertyChanged()
+        if not jumpLimitEnabled or jumpLimitWatchedHum ~= hum then return end
+        if getJumpHumanoid() ~= hum then return end
+        if hum.UseJumpPower ~= true then
+            jumpLimitResetCount = jumpLimitResetCount + 1
+            hum.UseJumpPower = true
+        end
+        if hum.JumpPower ~= jumpLimitValue then
+            jumpLimitResetCount = jumpLimitResetCount + 1
+            hum.JumpPower = jumpLimitValue
+        end
+    end
+
+    table.insert(
+        jumpLimitPropConns,
+        hum:GetPropertyChangedSignal("JumpPower"):Connect(onJumpPropertyChanged)
+    )
+    table.insert(
+        jumpLimitPropConns,
+        hum:GetPropertyChangedSignal("UseJumpPower"):Connect(onJumpPropertyChanged)
+    )
+end
+
+local function applyJumpLimit()
+    if not jumpLimitEnabled then return end
+    local hum = getJumpHumanoid()
+    if not hum then return end
+    watchJumpHumanoid(hum)
+
+    local beforePower = hum.JumpPower
+    local beforeUseJumpPower = hum.UseJumpPower
+    if hum.UseJumpPower ~= true then
+        hum.UseJumpPower = true
+    end
+    if hum.JumpPower ~= jumpLimitValue then
+        hum.JumpPower = jumpLimitValue
+    end
+
+    -- 測試用除錯輸出：每秒印一次，看遊戲有沒有在我們寫入之間把 JumpPower 改回去
+    local now = os.clock()
+    if now - jumpLimitLastLog >= 1 then
+        jumpLimitLastLog = now
+        print(
+            "[TN Hub][跳躍] 目標:", jumpLimitValue,
+            "寫入前讀到 JumpPower:", beforePower,
+            "UseJumpPower:", beforeUseJumpPower,
+            "寫入後 JumpPower:", hum.JumpPower,
+            "被外部改掉次數:", jumpLimitResetCount
+        )
+    end
+end
+
+local function stopJumpLimit()
+    jumpLimitEnabled = false
+    if jumpLimitConn then
+        jumpLimitConn:Disconnect()
+        jumpLimitConn = nil
+    end
+    clearJumpWatchers()
+
+    local hum = getJumpHumanoid()
+    if hum then
+        pcall(function()
+            if jumpLimitSavedJumpHeight ~= nil then
+                hum.JumpHeight = jumpLimitSavedJumpHeight
+            end
+            if jumpLimitSavedJumpPower ~= nil then
+                hum.JumpPower = jumpLimitSavedJumpPower
+            end
+            if jumpLimitSavedUseJumpPower ~= nil then
+                hum.UseJumpPower = jumpLimitSavedUseJumpPower
+            end
+        end)
+    end
+
+    jumpLimitSavedUseJumpPower = nil
+    jumpLimitSavedJumpPower = nil
+    jumpLimitSavedJumpHeight = nil
+end
+
+local function startJumpLimit()
+    if jumpLimitEnabled then return end
+    jumpLimitEnabled = true
+    jumpLimitLastLog = 0
+    jumpLimitResetCount = 0
+
+    local hum = getJumpHumanoid()
+    if hum then
+        jumpLimitSavedUseJumpPower = hum.UseJumpPower
+        jumpLimitSavedJumpPower = hum.JumpPower
+        jumpLimitSavedJumpHeight = hum.JumpHeight
+    else
+        -- 開啟時角色還沒載入，先記 Roblox 預設值，等角色重生後由 RenderStepped 自動套用
+        jumpLimitSavedUseJumpPower = true
+        jumpLimitSavedJumpPower = 50
+        jumpLimitSavedJumpHeight = 7.2
+    end
+
+    applyJumpLimit()
+    jumpLimitConn = RunService.RenderStepped:Connect(applyJumpLimit)
+    print(
+        "[TN Hub][跳躍] 開始 -> 目標 JumpPower:", jumpLimitValue,
+        "原本 JumpPower:", jumpLimitSavedJumpPower,
+        "原本 UseJumpPower:", jumpLimitSavedUseJumpPower
+    )
+end
+
+local jumpLimitToggle = TabMain:Toggle({
+    Title = "解除跳躍高度限制",
+    Desc = "更改跳躍高度上限",
+    Value = false,
+    Flag = "jump_limit",
+    Callback = function(state)
+        if state then
+            startJumpLimit()
+        else
+            stopJumpLimit()
+        end
+        print("[TN Hub] 解除跳躍高度限制 ->", state, "跳躍高度:", jumpLimitValue)
+    end,
+})
+
+local jumpLimitBox = nil
+
+-- 把輸入框掛在「解除跳躍高度限制」標題文字旁邊 (樣式和速度限制解除的輸入框相同)
+local function attachJumpLimitInput()
+    local okAttach, err = pcall(function()
+        local frameObj = type(jumpLimitToggle) == "table" and jumpLimitToggle.ToggleFrame or nil
+        local ui = type(frameObj) == "table" and frameObj.UIElements or nil
+        local titleLabel = ui and ui.Title
+
+        -- 備用：如果 UIElements.Title 抓不到，就在卡片裡用文字找標題
+        if not titleLabel then
+            local mainCard = ui and ui.Main
+            if mainCard then
+                for _, d in ipairs(mainCard:GetDescendants()) do
+                    if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text == "解除跳躍高度限制" then
+                        titleLabel = d
+                        break
+                    end
+                end
+            end
+        end
+        if not titleLabel or not titleLabel.Parent then return end
+        if jumpLimitBox and jumpLimitBox.Parent then return end
+
+        local box = Instance.new("TextBox")
+        box.Name = "JumpLimitInput"
+        box.Size = UDim2.fromOffset(JUMP_LIMIT_INPUT_W, JUMP_LIMIT_INPUT_H)
+        box.Position = UDim2.new(0, JUMP_LIMIT_INPUT_X, 0.5, 0)
+        box.AnchorPoint = Vector2.new(0, 0.5)
+        box.BackgroundColor3 = Color3.fromHex("#18181b")
+        box.BorderSizePixel = 0
+        box.Text = ""
+        box.PlaceholderText = "輸入50~500"
+        box.PlaceholderColor3 = Color3.fromHex("#999999")
+        box.TextColor3 = Color3.fromHex("#FFFFFF")
+        box.TextSize = 14
+        box.Font = Enum.Font.SourceSansBold
+        box.ClearTextOnFocus = false
+        box.TextXAlignment = Enum.TextXAlignment.Center
+        box.ZIndex = 20
+        box.Parent = titleLabel
+
+        local boxCorner = Instance.new("UICorner")
+        boxCorner.CornerRadius = UDim.new(0, 5)
+        boxCorner.Parent = box
+
+        local boxStroke = Instance.new("UIStroke")
+        boxStroke.Thickness = 1.5
+        boxStroke.Color = Color3.fromHex("#1f2a1f")
+        boxStroke.Parent = box
+
+        -- 只允許輸入數字，其他字元自動濾掉
+        box:GetPropertyChangedSignal("Text"):Connect(function()
+            local filtered = (string.gsub(box.Text, "[^%d]", ""))
+            if filtered ~= box.Text then
+                box.Text = filtered
+            end
+        end)
+
+        -- 失去焦點時讀取數值：無效就還原成目前值，超出 50~500 就夾回範圍
+        box.FocusLost:Connect(function()
+            local v = tonumber(box.Text)
+            if v then
+                jumpLimitValue = clampJumpLimit(v)
+            end
+            box.Text = tostring(jumpLimitValue)
+            applyJumpLimit()
+            print("[TN Hub] 跳躍高度限制輸入框 ->", jumpLimitValue)
+        end)
+
+        jumpLimitBox = box
+    end)
+
+    if not okAttach then
+        warn("[TN Hub] 跳躍高度限制輸入框建立失敗: " .. tostring(err))
+    end
+end
+
+attachJumpLimitInput()
+
+-- ===== 6.8 穿牆（把角色所有 BasePart 的 CanCollide 設為 false，關閉時還原） =====
+
+local noclipEnabled = false
+local noclipConn = nil
+local noclipWatchedChar = nil
+local noclipSavedCollide = {}
+local noclipLastLog = 0
+local noclipChangedCount = 0
+
+local function getNoclipCharacter()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health > 0 then
+        return char
+    end
+    return nil
+end
+
+-- 還原開啟穿牆前每個部件的 CanCollide 狀態
+local function clearNoclipSaved()
+    for part, saved in pairs(noclipSavedCollide) do
+        if part and part.Parent then
+            pcall(function()
+                part.CanCollide = saved
+            end)
+        end
+    end
+    noclipSavedCollide = {}
+end
+
+local function applyNoclip()
+    if not noclipEnabled then return end
+    local char = getNoclipCharacter()
+    if not char then return end
+
+    -- 角色重生或換角色時，舊角色已被移除，重新記錄新角色的原始碰撞狀態
+    if noclipWatchedChar ~= char then
+        noclipWatchedChar = char
+        noclipSavedCollide = {}
+    end
+
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if noclipSavedCollide[part] == nil then
+                noclipSavedCollide[part] = part.CanCollide
+            end
+            if part.CanCollide then
+                part.CanCollide = false
+                noclipChangedCount = noclipChangedCount + 1
+            end
+        end
+    end
+
+    -- 測試用除錯輸出：每秒印一次，看穿牆是否仍在維持
+    local now = os.clock()
+    if now - noclipLastLog >= 1 then
+        noclipLastLog = now
+        print(
+            "[TN Hub][穿牆] 開啟中",
+            "角色:", char.Name,
+            "已關閉碰撞次數:", noclipChangedCount
+        )
+    end
+end
+
+local function stopNoclip()
+    noclipEnabled = false
+    if noclipConn then
+        noclipConn:Disconnect()
+        noclipConn = nil
+    end
+    clearNoclipSaved()
+    noclipWatchedChar = nil
+end
+
+local function startNoclip()
+    if noclipEnabled then return end
+    noclipEnabled = true
+    noclipLastLog = 0
+    noclipChangedCount = 0
+    noclipWatchedChar = nil
+    noclipSavedCollide = {}
+    applyNoclip()
+    noclipConn = RunService.RenderStepped:Connect(applyNoclip)
+    print("[TN Hub][穿牆] 開始 -> 將角色碰撞關閉")
+end
+
+-- 穿牆開關依需求移到「主要功能」最下方（6.11 之後）建立
+
+-- ===== 6.9 自動v3（種族覺醒 V3：透過 Remotes/CommE 的 ActivateAbility 啟動） =====
+
+local autoV3Enabled = false
+
+local function getCommE()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    return remotes and remotes:FindFirstChild("CommE")
+end
+
+local function runAutoV3()
+    local commE = getCommE()
+    if not commE then return end
+    pcall(function()
+        commE:FireServer("ActivateAbility")
+    end)
+end
+
+task.spawn(function()
+    while true do
+        if _G.TNHub_Session ~= SESSION_ID then break end
+        if autoV3Enabled then
+            pcall(runAutoV3)
+            task.wait(2)
+        else
+            task.wait(1)
+        end
+    end
+end)
+
+TabMain:Toggle({
+    Title = "自動v3",
+    Value = false,
+    Flag = "auto_v3",
+    Callback = function(state)
+        autoV3Enabled = state
+        print("[TN Hub] 自動v3 ->", state)
+    end,
+})
+
+-- ===== 6.10 自動v4（種族 V4：RaceEnergy >= 1 且尚未變身時，用 Awakening 工具的 RemoteFunction 變身） =====
+
+local autoV4Enabled = false
+
+local function runAutoV4()
+    local char = LocalPlayer.Character
+    if not char then return end
+    local energy = char:FindFirstChild("RaceEnergy")
+    local transformed = char:FindFirstChild("RaceTransformed")
+    if not energy or energy.Value < 1 or not transformed or transformed.Value then
+        return
+    end
+    local awakening = (LocalPlayer.Backpack and LocalPlayer.Backpack:FindFirstChild("Awakening"))
+        or char:FindFirstChild("Awakening")
+    if awakening then
+        pcall(function() awakening.RemoteFunction:InvokeServer(true) end)
+    end
+end
+
+task.spawn(function()
+    while true do
+        if _G.TNHub_Session ~= SESSION_ID then break end
+        if autoV4Enabled then
+            pcall(runAutoV4)
+            task.wait(1)
+        else
+            task.wait(1)
+        end
+    end
+end)
+
+TabMain:Toggle({
+    Title = "自動v4",
+    Value = false,
+    Flag = "auto_v4",
+    Callback = function(state)
+        autoV4Enabled = state
+        print("[TN Hub] 自動v4 ->", state)
+    end,
+})
+
+-- ===== 6.11 自動開啟武裝色（角色沒有 HasBuso 時，透過 Remotes/CommF_ 的 Buso 開啟） =====
+
+local autoHakiEnabled = false
+
+local function getCommF()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    return remotes and remotes:FindFirstChild("CommF_")
+end
+
+local function runAutoHaki()
+    local char = LocalPlayer.Character
+    if not char or char:FindFirstChild("HasBuso") then return end
+    local commF = getCommF()
+    if not commF then return end
+    pcall(function()
+        commF:InvokeServer("Buso")
+    end)
+end
+
+task.spawn(function()
+    while true do
+        if _G.TNHub_Session ~= SESSION_ID then break end
+        if autoHakiEnabled then
+            pcall(runAutoHaki)
+            task.wait(2)
+        else
+            task.wait(1)
+        end
+    end
+end)
+
+TabMain:Toggle({
+    Title = "自動開啟武裝色",
+    Value = false,
+    Flag = "auto_buso",
+    Callback = function(state)
+        autoHakiEnabled = state
+        print("[TN Hub] 自動開啟武裝色 ->", state)
+    end,
+})
+
+-- 穿牆開關（原在 6.8，依需求移到「主要功能」最下方）
+TabMain:Toggle({
+    Title = "穿牆",
+    Value = false,
+    Flag = "noclip",
+    Callback = function(state)
+        if state then
+            startNoclip()
+        else
+            stopNoclip()
+        end
+        print("[TN Hub] 穿牆 ->", state)
+    end,
+})
+
+-- ===== 6.12 開啟龍炮m1攻擊（自動瞄準最近敵方目標：攻擊範圍內有玩家時優先打玩家，否則打怪物） =====
+-- 整段用 do ... end 包住，讓這區的變數與函式只在區塊內有效，避免主程式累積太多 local
+do
+
+-- 原理（和參考腳本相同）：
+-- 1) 從 ReplicatedStorage.Controllers.CombatController 的 Attack 函式裡，找到內含固定數值 727595 的射擊函式
+-- 2) 該射擊函式持有遊戲自己的隨機數狀態（5 個 upvalue），每次射擊前先用相同公式推進一次狀態
+-- 3) 把推進後的校驗碼送給 Remotes.Validator2，再透過 Net 的 RE/ShootGunEvent 送出「射擊位置 + 命中部件」
+
+local DRAGON_RANGE = 450
+
+-- 爆發／過熱循環設定：一次快速打出多發把熱度條打滿進入過熱，過熱冷卻結束後再重複
+local DRAGON_BURST_SHOTS = 30        -- 每輪爆發最多幾發（若遊戲有提供「過熱」狀態，會提早停止）
+local DRAGON_BURST_INTERVAL = 0.03   -- 爆發時每發間隔（秒）：0.03 ≈ 每秒 33 發
+local DRAGON_BURST_MAX_FAILS = 3     -- 連續發送失敗幾發就提早結束這輪
+local DRAGON_OVERHEAT_WAIT = 1.0     -- 爆發後等待過熱冷卻的秒數（讀得到遊戲過熱狀態時以遊戲為準；調大=更保守，調小=更快）
+
+local function isDragonTool(tool)
+    if not tool or not tool:IsA("Tool") then return false end
+    local n = string.lower(tool.Name)
+    return n == "dragonstorm" or string.find(n, "dragonstorm", 1, true) ~= nil
+end
+
+-- 檢查整個裝備欄：身上（Character）＋背包（Backpack）是否至少有一把龍炮
+local function findDragonToolInInventory()
+    local char = LocalPlayer.Character
+    if char then
+        for _, d in ipairs(char:GetChildren()) do
+            if d:IsA("Tool") and isDragonTool(d) then
+                return d, "Character"
+            end
+        end
+    end
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, d in ipairs(backpack:GetChildren()) do
+            if d:IsA("Tool") and isDragonTool(d) then
+                return d, "Backpack"
+            end
+        end
+    end
+    return nil
+end
+
+local DRAGON_LIMB_PARTS = {
+    "Head", "UpperTorso", "LowerTorso",
+    "LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm",
+    "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg",
+    "HumanoidRootPart",
+}
+
+local dragonAttackEnabled = false
+local dragonShootFunc = nil
+local dragonUpIdx = nil
+local dragonLastInitTry = 0
+local dragonInitWarned = false
+local dragonFireCount = 0
+local dragonFailCount = 0
+local dragonLastLog = 0
+local dragonLastWaitLog = 0
+local dragonLastNoTargetLog = 0
+local dragonLastToken = nil
+local dragonLastCounter = nil
+local dragonLastErr = nil
+local dragonWarnedErr = nil
+local dragonLastShotInfo = nil
+
+-- 爆發／過熱狀態
+local dragonBurstActive = false
+local dragonBurstLeft = 0
+local dragonBurstFails = 0
+local dragonBurstCount = 0
+local dragonCoolingUntil = 0
+local dragonCooldownStart = 0
+local dragonCooldownLog = 0
+local dragonNextShotAt = 0
+local dragonInventoryInvalid = false   -- 裝備欄（背包＋身上）完全沒有龍炮時為 true（失效模式）
+local dragonInventoryMissingSince = 0
+local DRAGON_INVENTORY_MISSING_GRACE = 1.0   -- 裝備欄偵測不到龍炮持續多久才進入失效模式（避免重生載入時誤判）
+local dragonToggle = nil
+
+local DRAGON_MARKER = 727595
+
+-- 呼叫單一 upvalue 讀取函式並取出數值
+-- 標準回傳是 (name, value)；若執行器只回傳 value 也一併相容
+local function callDragonGetter(getter, fn, index)
+    local ok, name, value = pcall(getter, fn, index)
+    if not ok then return nil end
+    if value ~= nil then return value end
+    if name ~= nil and type(name) ~= "string" then return name end
+    return nil
+end
+
+-- 讀取函式的 upvalue 清單：不同執行器可能提供 debug.getupvalues、全域 getupvalues 或 getupvalue
+-- 回傳 list, count（count 是實際可讀到的 upvalue 數量，避免遇到 nil 就提早中斷）
+local function getDragonUpvalueList(fn)
+    if type(debug) == "table" and type(debug.getupvalues) == "function" then
+        local ok, list = pcall(debug.getupvalues, fn)
+        if ok and type(list) == "table" then return list, #list end
+    end
+    if type(getupvalues) == "function" then
+        local ok, list = pcall(getupvalues, fn)
+        if ok and type(list) == "table" then return list, #list end
+    end
+
+    local getter = nil
+    if type(debug) == "table" and type(debug.getupvalue) == "function" then
+        getter = debug.getupvalue
+    elseif type(getupvalue) == "function" then
+        getter = getupvalue
+    end
+
+    local list, n = {}, 0
+    if not getter then return list, n end
+    local i = 1
+    while i <= 200 do
+        local rawOk, rawName, rawValue = pcall(getter, fn, i)
+        if not rawOk then break end
+        if rawName == nil and rawValue == nil then break end
+        local v = callDragonGetter(getter, fn, i)
+        if v == nil and rawName == nil and rawValue == nil then break end
+        list[i] = v
+        n = i
+        i = i + 1
+    end
+    return list, n
+end
+
+-- 讀取單一 upvalue：依序嘗試各種執行器可能提供的函式，讀到非 nil 才採用
+local function readDragonUpvalue(fn, index)
+    if type(debug) == "table" and type(debug.getupvalue) == "function" then
+        local v = callDragonGetter(debug.getupvalue, fn, index)
+        if v ~= nil then return v, "debug.getupvalue" end
+    end
+    if type(getupvalue) == "function" then
+        local v = callDragonGetter(getupvalue, fn, index)
+        if v ~= nil then return v, "getupvalue" end
+    end
+    if type(debug) == "table" and type(debug.getupvalues) == "function" then
+        local ok, list = pcall(debug.getupvalues, fn)
+        if ok and type(list) == "table" and list[index] ~= nil then
+            return list[index], "debug.getupvalues"
+        end
+    end
+    if type(getupvalues) == "function" then
+        local ok, list = pcall(getupvalues, fn)
+        if ok and type(list) == "table" and list[index] ~= nil then
+            return list[index], "getupvalues"
+        end
+    end
+    return nil, nil
+end
+
+-- 寫入單一 upvalue，並立刻讀回來確認真的寫進去了
+-- 回傳 ok, 方法名稱或錯誤原因
+local function writeDragonUpvalue(fn, index, value)
+    local lastErr = nil
+    if type(debug) == "table" and type(debug.setupvalue) == "function" then
+        local ok, err = pcall(debug.setupvalue, fn, index, value)
+        if ok then
+            local now = readDragonUpvalue(fn, index)
+            if now == value then return true, "debug.setupvalue" end
+            lastErr = "debug.setupvalue 寫入後讀回不符"
+        else
+            lastErr = "debug.setupvalue: " .. tostring(err)
+        end
+    end
+    if type(setupvalue) == "function" then
+        local ok, err = pcall(setupvalue, fn, index, value)
+        if ok then
+            local now = readDragonUpvalue(fn, index)
+            if now == value then return true, "setupvalue" end
+            lastErr = "setupvalue 寫入後讀回不符"
+        else
+            lastErr = "setupvalue: " .. tostring(err)
+        end
+    end
+    if not lastErr then lastErr = "執行器沒有 setupvalue 函式" end
+    return false, lastErr
+end
+
+-- 找出函式內數值等於 marker (727595) 的 upvalue 索引
+-- 用「實際讀取用的函式」再確認一次索引，避免 getupvalues 的排列順序和 getupvalue 不一致
+local function findDragonMarkerIndex(fn)
+    local ups, n = getDragonUpvalueList(fn)
+    local fallback = nil
+    for i = 1, n do
+        if ups[i] == DRAGON_MARKER then
+            fallback = fallback or i
+            local actual = readDragonUpvalue(fn, i)
+            if actual == DRAGON_MARKER then return i end
+        end
+    end
+    if fallback then return fallback end
+    for i = 1, 200 do
+        local v = readDragonUpvalue(fn, i)
+        if v == nil then break end
+        if v == DRAGON_MARKER then return i end
+    end
+    return nil
+end
+
+-- 印出目前射擊函式上 7 個關鍵 upvalue 的數值，方便確認索引與狀態是否正確
+local function printDragonShotState()
+    if not dragonShootFunc or not dragonUpIdx then return end
+    local idx = dragonUpIdx
+    local u20, src = readDragonUpvalue(dragonShootFunc, idx.u20)
+    local u21 = readDragonUpvalue(dragonShootFunc, idx.u21)
+    local u22 = readDragonUpvalue(dragonShootFunc, idx.u22)
+    local u23 = readDragonUpvalue(dragonShootFunc, idx.u23)
+    local u24 = readDragonUpvalue(dragonShootFunc, idx.u24)
+    local u25 = readDragonUpvalue(dragonShootFunc, idx.u25)
+    local u26 = readDragonUpvalue(dragonShootFunc, idx.u26)
+    print(
+        "[TN Hub][龍炮] 射擊狀態",
+        "讀取來源:", tostring(src),
+        "u20(標記):", tostring(u20),
+        "u21:", tostring(u21),
+        "u22:", tostring(u22),
+        "u23:", tostring(u23),
+        "u24:", tostring(u24),
+        "u25:", tostring(u25),
+        "u26(序號):", tostring(u26)
+    )
+end
+
+-- 收集 CombatController 模組裡所有可能是射擊起點的函式：Attack、模組匯出的函式、以及它們子表中的函式
+local function collectCombatFunctions(combat)
+    local fns, seen = {}, {}
+    local function add(fn)
+        if type(fn) == "function" and not seen[fn] then
+            seen[fn] = true
+            fns[#fns + 1] = fn
+        end
+    end
+    if type(combat) == "table" then
+        add(combat.Attack)
+        for _, v in pairs(combat) do
+            if type(v) == "function" then
+                add(v)
+            elseif type(v) == "table" then
+                for _, v2 in pairs(v) do
+                    if type(v2) == "function" then
+                        add(v2)
+                    end
+                end
+            end
+        end
+    elseif type(combat) == "function" then
+        add(combat)
+    end
+    return fns
+end
+
+-- 從起始函式往內層 upvalue 遞迴找「內含 marker 數值的函式」
+-- 回傳：找到的函式, marker 所在的 upvalue 位置, 共掃描幾個函式, 函式內數值常數樣本
+local function scanFunctionsForMarker(startFns, marker, maxDepth)
+    local visited = {}
+    local numberSeen = {}
+    local numbers = {}
+    local checked = 0
+
+    local function scan(fn, depth)
+        if type(fn) ~= "function" or visited[fn] or depth > maxDepth then return nil end
+        visited[fn] = true
+        checked = checked + 1
+        local ups, n = getDragonUpvalueList(fn)
+
+        for i = 1, n do
+            local v = ups[i]
+            if v == marker then
+                local actual = readDragonUpvalue(fn, i)
+                if actual == marker then return fn, i end
+                local mIdx = findDragonMarkerIndex(fn)
+                if mIdx then return fn, mIdx end
+                return fn, i
+            end
+        end
+        for i = 1, n do
+            local v = ups[i]
+            if type(v) == "number" and v == math.floor(v) and v >= 1000 and v <= 1000000000 then
+                if not numberSeen[v] and #numbers < 12 then
+                    numberSeen[v] = true
+                    numbers[#numbers + 1] = v
+                end
+            end
+        end
+
+        for i = 1, n do
+            local v = ups[i]
+            if type(v) == "function" then
+                local foundFn, foundIdx = scan(v, depth + 1)
+                if foundFn then
+                    return foundFn, foundIdx
+                end
+            end
+        end
+        return nil
+    end
+
+    for i = 1, #startFns do
+        local foundFn, foundIdx = scan(startFns[i], 0)
+        if foundFn then
+            return foundFn, foundIdx, checked, numbers
+        end
+    end
+    return nil, nil, checked, numbers
+end
+
+local function initDragonAttack()
+    if dragonShootFunc then return true end
+
+    local status = {
+        controllers = false,
+        module = false,
+        attack = false,
+        checked = 0,
+        numbers = {},
+        method = "無",
+        candidates = 0,
+    }
+
+    pcall(function()
+        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+        status.controllers = controllers ~= nil
+        if not controllers then return end
+
+        local combatModule = controllers:FindFirstChild("CombatController")
+        status.module = combatModule ~= nil
+        if not combatModule then return end
+
+        local okReq, combat = pcall(require, combatModule)
+        if not okReq then return end
+
+        local attack = type(combat) == "table" and combat.Attack or nil
+        status.attack = type(attack) == "function"
+        if type(attack) ~= "function" then return end
+
+        -- 1) 先照參考腳本：Attack 的直接函式 upvalue 裡，第一個自身 upvalue 含 727595 的函式
+        local chosenFn, chosenIdx = nil, nil
+        local directCount = 0
+        local attackUps, attackN = getDragonUpvalueList(attack)
+        for i = 1, attackN do
+            local v = attackUps[i]
+            if type(v) == "function" then
+                local markerIdx = findDragonMarkerIndex(v)
+                if markerIdx then
+                    directCount = directCount + 1
+                    if not chosenFn then
+                        chosenFn, chosenIdx = v, markerIdx
+                    end
+                end
+            end
+        end
+
+        if chosenFn then
+            status.method = "Attack直接upvalue"
+            status.checked = directCount
+            status.candidates = directCount
+            dragonShootFunc = chosenFn
+            dragonUpIdx = {
+                u25 = chosenIdx - 3, u21 = chosenIdx - 2, u24 = chosenIdx - 1,
+                u20 = chosenIdx, u22 = chosenIdx + 1, u23 = chosenIdx + 2, u26 = chosenIdx + 3,
+            }
+            return
+        end
+
+        -- 2) 備用：遞迴掃描模組內其他函式
+        local fns = collectCombatFunctions(combat)
+        local foundFn, foundIdx, checked, numbers = scanFunctionsForMarker(fns, DRAGON_MARKER, 3)
+        status.checked = checked
+        status.numbers = numbers
+        if foundFn then
+            status.method = "遞迴掃描"
+            status.candidates = 1
+            dragonShootFunc = foundFn
+            dragonUpIdx = {
+                u25 = foundIdx - 3, u21 = foundIdx - 2, u24 = foundIdx - 1,
+                u20 = foundIdx, u22 = foundIdx + 1, u23 = foundIdx + 2, u26 = foundIdx + 3,
+            }
+        end
+    end)
+
+    if dragonShootFunc then
+        print(
+            "[TN Hub][龍炮] 已找到射擊函式",
+            "方法:", status.method,
+            "候選數:", status.candidates,
+            "掃描函式數:", status.checked,
+            "標記索引:", dragonUpIdx and dragonUpIdx.u20 or "?",
+            "u20~u26 索引:",
+            dragonUpIdx and (tostring(dragonUpIdx.u20) .. "," .. tostring(dragonUpIdx.u21) .. "," .. tostring(dragonUpIdx.u22) .. "," .. tostring(dragonUpIdx.u23) .. "," .. tostring(dragonUpIdx.u24) .. "," .. tostring(dragonUpIdx.u25) .. "," .. tostring(dragonUpIdx.u26)) or "?"
+        )
+        pcall(printDragonShotState)
+        return true
+    end
+
+    if not dragonInitWarned then
+        dragonInitWarned = true
+        warn(
+            "[TN Hub][龍炮] 找不到射擊函式",
+            "Controllers:", status.controllers,
+            "CombatController:", status.module,
+            "Attack:", status.attack,
+            "已掃描函式數:", status.checked,
+            "函式內數值樣本:", table.concat(status.numbers, ",")
+        )
+    end
+    return false
+end
+
+-- 嘗試讀取龍炮的熱度／過熱狀態（不同遊戲版本可能用屬性、數值或 BoolValue 放在工具或角色上）
+-- 讀不到時回傳 nil, nil，這時就改用固定的爆發發數與冷卻秒數
+local function readDragonHeat(tool, char)
+    local heat, over = nil, nil
+    local function inspect(inst)
+        if not inst then return end
+        local okA, attrs = pcall(function() return inst:GetAttributes() end)
+        if okA and type(attrs) == "table" then
+            for name, v in pairs(attrs) do
+                local low = string.lower(name)
+                if string.find(low, "overheat", 1, true) and type(v) == "boolean" then
+                    over = v
+                elseif (low == "heat" or low == "heatvalue" or low == "currentheat") and type(v) == "number" then
+                    heat = v
+                end
+            end
+        end
+        for _, d in ipairs(inst:GetChildren()) do
+            local low = string.lower(d.Name)
+            if d:IsA("BoolValue") and string.find(low, "overheat", 1, true) then
+                over = d.Value
+            elseif (d:IsA("NumberValue") or d:IsA("IntValue"))
+               and (low == "heat" or low == "heatvalue" or low == "currentheat") then
+                heat = d.Value
+            end
+        end
+    end
+    pcall(function()
+        inspect(tool)
+        inspect(char)
+    end)
+    return heat, over
+end
+
+-- 開啟開關時印一次環境檢查，方便判斷是哪一環節不成立
+local function logDragonDiagnostics()
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+    local hasGetUpvalues = type(debug) == "table" and type(debug.getupvalues) == "function"
+    local hasGetUpvaluesGlobal = type(getupvalues) == "function"
+    local hasGetUpvalue = (type(debug) == "table" and type(debug.getupvalue) == "function")
+        or type(getupvalue) == "function"
+    local hasSetUpvalue = (type(debug) == "table" and type(debug.setupvalue) == "function")
+        or type(setupvalue) == "function"
+    print(
+        "[TN Hub][龍炮] 狀態檢查",
+        "手持工具:", tool and tool.Name or "無",
+        "Controllers:", controllers ~= nil,
+        "CombatController:", controllers ~= nil and controllers:FindFirstChild("CombatController") ~= nil,
+        "ShootGunEvent:", Net ~= nil and Net:FindFirstChild("RE/ShootGunEvent") ~= nil,
+        "Validator2:", remotes ~= nil and remotes:FindFirstChild("Validator2") ~= nil,
+        "debug.getupvalues:", hasGetUpvalues,
+        "getupvalues(全域):", hasGetUpvaluesGlobal,
+        "getupvalue:", hasGetUpvalue,
+        "setupvalue:", hasSetUpvalue,
+        "射擊函式:", dragonShootFunc ~= nil
+    )
+    local heat, over = readDragonHeat(tool, char)
+    print("[TN Hub][龍炮] 熱度偵測", "heat:", tostring(heat), "overheat:", tostring(over))
+    if dragonShootFunc and dragonUpIdx then
+        pcall(printDragonShotState)
+    end
+end
+
+-- 送出一發龍炮 m1（位置 + 命中部件），並同步推進遊戲的隨機數狀態
+-- 回傳：是否成功送出, 失敗原因, 本次資訊（token / 序號 / 使用的讀寫函式）
+local function fireDragonShot(pos, hitPart)
+    if not dragonShootFunc or not dragonUpIdx then
+        return false, "尚未找到射擊函式"
+    end
+    local shootEvent = Net and Net:FindFirstChild("RE/ShootGunEvent")
+    if not shootEvent then
+        return false, "找不到 RE/ShootGunEvent"
+    end
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local validator = remotes and remotes:FindFirstChild("Validator2")
+    if not validator then
+        return false, "找不到 Remotes.Validator2"
+    end
+
+    local idx = dragonUpIdx
+    local u20, src = readDragonUpvalue(dragonShootFunc, idx.u20)
+    local u21 = readDragonUpvalue(dragonShootFunc, idx.u21)
+    local u22 = readDragonUpvalue(dragonShootFunc, idx.u22)
+    local u23 = readDragonUpvalue(dragonShootFunc, idx.u23)
+    local u24 = readDragonUpvalue(dragonShootFunc, idx.u24)
+    local u25 = readDragonUpvalue(dragonShootFunc, idx.u25)
+    local u26 = readDragonUpvalue(dragonShootFunc, idx.u26)
+    if type(u20) ~= "number" or type(u21) ~= "number" or type(u22) ~= "number"
+       or type(u23) ~= "number" or type(u24) ~= "number" or type(u25) ~= "number"
+       or type(u26) ~= "number" then
+        return false, string.format(
+            "讀取 upvalue 失敗 (u20=%s u21=%s u22=%s u23=%s u24=%s u25=%s u26=%s)",
+            tostring(u20), tostring(u21), tostring(u22), tostring(u23),
+            tostring(u24), tostring(u25), tostring(u26)
+        )
+    end
+
+    local u79 = u25 * u21
+    local u80 = (u24 * u21 + u25 * u20) % u22
+    u80 = (u80 * u22 + u79) % u23
+    local newU24 = math.floor(u80 / u22)
+    local newU25 = u80 - newU24 * u22
+    local newU26 = u26 + 1
+
+    local ok24, w24 = writeDragonUpvalue(dragonShootFunc, idx.u24, newU24)
+    local ok25, w25 = writeDragonUpvalue(dragonShootFunc, idx.u25, newU25)
+    local ok26, w26 = writeDragonUpvalue(dragonShootFunc, idx.u26, newU26)
+    if not (ok24 and ok25 and ok26) then
+        return false, string.format(
+            "upvalue 寫入失敗 (u24:%s u25:%s u26:%s)",
+            tostring(w24), tostring(w25), tostring(w26)
+        )
+    end
+
+    local token = math.floor(u80 / u23 * 16777215)
+    local okValidator, errValidator = pcall(function()
+        validator:FireServer(token, newU26)
+    end)
+    if not okValidator then
+        return false, "Validator2 發送失敗: " .. tostring(errValidator)
+    end
+    local okShoot, errShoot = pcall(function()
+        shootEvent:FireServer(pos, { hitPart })
+    end)
+    if not okShoot then
+        return false, "ShootGunEvent 發送失敗: " .. tostring(errShoot)
+    end
+
+    return true, nil, {
+        token = token,
+        counter = newU26,
+        reader = src,
+        writer = w26,
+        u20 = u20, u21 = u21, u22 = u22, u23 = u23,
+        u24 = newU24, u25 = newU25,
+    }
+end
+
+-- 判斷是否為隊友／盟友（在主畫面的 Allies 名單內就不打）
+local function isDragonAllyPlayer(plr)
+    local result = false
+    pcall(function()
+        local main = PlayerGui:FindFirstChild("Main")
+        local allies = main and main:FindFirstChild("Allies")
+        local container = allies and allies:FindFirstChild("Container")
+        local alliesFrame = container and container:FindFirstChild("Allies")
+        local scrolling = alliesFrame and alliesFrame:FindFirstChild("ScrollingFrame")
+        local frame = scrolling and scrolling:FindFirstChild("Frame")
+        if frame and frame:FindFirstChild(plr.Name) then
+            result = true
+        end
+    end)
+    return result
+end
+
+-- 橡膠果實能力者（參考腳本會跳過，避免打不中又浪費子彈）
+local function isDragonRubberPlayer(plr)
+    local result = false
+    pcall(function()
+        local data = plr:FindFirstChild("Data")
+        local fruit = data and data:FindFirstChild("DevilFruit")
+        if fruit and typeof(fruit.Value) == "string" and string.find(fruit.Value, "Rubber") then
+            result = true
+        end
+    end)
+    return result
+end
+
+local function isValidDragonPlayerTarget(plr)
+    if plr == LocalPlayer then return false end
+    if plr:GetAttribute("PvpDisabled") == true then return false end
+    if isDragonRubberPlayer(plr) then return false end
+    if isDragonAllyPlayer(plr) then return false end
+    local myTeam, theirTeam = LocalPlayer.Team, plr.Team
+    if myTeam and theirTeam and myTeam.Name == "Marines" and theirTeam.Name == "Marines" then
+        return false
+    end
+    return true
+end
+
+-- 先找玩家：範圍內最近的有效玩家目標
+local function findNearestPlayerTarget(myPos)
+    local bestPart, bestDist = nil, DRAGON_RANGE
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if isValidDragonPlayerTarget(plr) then
+            local pChar = plr.Character
+            local pRoot = pChar and pChar:FindFirstChild("HumanoidRootPart")
+            local pHum = pChar and pChar:FindFirstChildOfClass("Humanoid")
+            if pRoot and pHum and pHum.Health > 0 then
+                local dist = (pRoot.Position - myPos).Magnitude
+                if dist < bestDist then
+                    bestDist = dist
+                    bestPart = pRoot
+                end
+            end
+        end
+    end
+    return bestPart
+end
+
+local function isDragonPlayerCharacter(model)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character == model then return true end
+    end
+    return false
+end
+
+local function pickDragonLimb(model, fallback)
+    local available = {}
+    for _, name in ipairs(DRAGON_LIMB_PARTS) do
+        local part = model:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            available[#available + 1] = part
+        end
+    end
+    if #available == 0 then return fallback end
+    return available[math.random(1, #available)]
+end
+
+-- 沒有玩家目標時才找怪物：Enemies / SeaBeasts / Characters / SeaEvents（含子資料夾，最多往下 3 層）
+local function findNearestMobTarget(myPos)
+    local bestPart, bestDist = nil, DRAGON_RANGE
+
+    local function consider(part)
+        if not part or not part.Parent then return end
+        local dist = (part.Position - myPos).Magnitude
+        if dist < bestDist then
+            bestDist = dist
+            bestPart = part
+        end
+    end
+
+    local function scan(node, depth)
+        if not node or depth > 3 then return end
+        for _, e in ipairs(node:GetChildren()) do
+            if e:IsA("Folder") then
+                scan(e, depth + 1)
+            elseif e:IsA("Model") and e ~= LocalPlayer.Character and not isDragonPlayerCharacter(e) then
+                local hum = e:FindFirstChildOfClass("Humanoid")
+                local hrp = e:FindFirstChild("HumanoidRootPart")
+                local hp = e:FindFirstChild("Health")
+                local alive = (hum and hum.Health > 0) or (hp and hp:IsA("ValueBase") and hp.Value > 0)
+
+                if alive and hrp and hrp:IsA("BasePart") then
+                    consider(pickDragonLimb(e, hrp))
+                elseif alive then
+                    local engine = e:FindFirstChild("Engine")
+                    if engine and engine:IsA("BasePart") and e:FindFirstChild("VehicleSeat") then
+                        consider(engine)
+                    else
+                        scan(e, depth + 1)
+                    end
+                else
+                    scan(e, depth + 1)
+                end
+            end
+        end
+    end
+
+    for _, folderName in ipairs({ "Enemies", "SeaBeasts", "Characters", "SeaEvents" }) do
+        local folder = workspace:FindFirstChild(folderName)
+        if folder then
+            scan(folder, 0)
+        end
+    end
+    return bestPart
+end
+
+-- 右下角提示：必須裝備龍炮才能使用這個功能
+local function notifyDragonToolRequired()
+    pcall(function()
+        WindUI:Notify({
+            Title = "无法使用该功能！",
+            Content = "请装备龙炮在开启龙炮m1开关",
+            Duration = 3,
+            Icon = "alert-triangle",
+        })
+    end)
+end
+
+-- 讓功能失效／拒絕開啟：停止攻擊、自動把開關關掉、並跳出右下角提示
+local function rejectDragonToggleByTool(toolName, reasonText)
+    dragonAttackEnabled = false
+    dragonBurstActive = false
+    dragonBurstLeft = 0
+    dragonBurstFails = 0
+    dragonCoolingUntil = 0
+    dragonCooldownStart = 0
+    dragonNextShotAt = 0
+    if dragonToggle and type(dragonToggle.Set) == "function" then
+        pcall(function() dragonToggle:Set(false) end)
+    end
+    dragonAttackEnabled = false
+    print(
+        "[TN Hub][龍炮]", tostring(reasonText or "非裝備龍炮"),
+        "（手持:", tostring(toolName or "無"), "），已自動關閉開關"
+    )
+    notifyDragonToolRequired()
+end
+
+local function runDragonAttack()
+    if not dragonAttackEnabled then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not isDragonTool(tool) then
+        -- 裝備欄有龍炮時，空手或拿其他武器都直接略過：不攻擊、不關開關、不跳通知
+        return
+    end
+    local myRoot = char:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return end
+
+    if not dragonShootFunc then
+        local now = os.clock()
+        if now - dragonLastInitTry >= 3 then
+            dragonLastInitTry = now
+            initDragonAttack()
+        end
+        if not dragonShootFunc then
+            if not dragonInitWarned then
+                dragonInitWarned = true
+                warn("[TN Hub][龍炮] 尚未取得 Dragonstorm 射擊函式，會持續重試")
+            end
+            return
+        end
+    end
+
+    local now = os.clock()
+
+    -- 1) 過熱冷卻中：等冷卻時間到，若讀得到遊戲的過熱狀態則以遊戲解除為準（最多多等 3 秒避免卡住）
+    if dragonCoolingUntil > 0 then
+        local _, over = readDragonHeat(tool, char)
+        local cooled = false
+        if over == true then
+            cooled = (now - dragonCooldownStart) >= (DRAGON_OVERHEAT_WAIT + 3)
+        elseif now >= dragonCoolingUntil then
+            cooled = true
+        end
+        if not cooled then
+            if now - dragonCooldownLog >= 1 then
+                dragonCooldownLog = now
+                print(
+                    "[TN Hub][龍炮] 過熱冷卻中",
+                    "剩餘約:", string.format("%.1f", math.max(0, dragonCoolingUntil - now)),
+                    "過熱狀態:", tostring(over)
+                )
+            end
+            return
+        end
+        dragonCoolingUntil = 0
+        dragonCooldownLog = 0
+        dragonBurstActive = false
+    end
+
+    -- 2) 爆發期間控制每發間隔
+    if now < dragonNextShotAt then return end
+
+    -- 3) 攻擊範圍內有有效玩家就打最近的玩家；沒有玩家才打最近的怪物
+    local targetPart = findNearestPlayerTarget(myRoot.Position)
+    local targetType = "玩家"
+    if not targetPart then
+        targetPart = findNearestMobTarget(myRoot.Position)
+        targetType = "怪物"
+    end
+    if not targetPart then
+        dragonNextShotAt = now + 0.15
+        if now - dragonLastNoTargetLog >= 3 then
+            dragonLastNoTargetLog = now
+            print("[TN Hub][龍炮] 範圍內沒有可攻擊目標（半徑 ", DRAGON_RANGE, "）")
+        end
+        return
+    end
+
+    -- 4) 開始新一輪爆發
+    if not dragonBurstActive then
+        dragonBurstActive = true
+        dragonBurstLeft = DRAGON_BURST_SHOTS
+        dragonBurstFails = 0
+        dragonBurstCount = dragonBurstCount + 1
+    end
+
+    -- 5) 射一發
+    local targetDist = (targetPart.Position - myRoot.Position).Magnitude
+    local okShot, shotErr, shotInfo = fireDragonShot(targetPart.Position, targetPart)
+    now = os.clock()
+    local targetName = targetPart.Parent and targetPart.Parent.Name or "?"
+
+    if okShot then
+        dragonFireCount = dragonFireCount + 1
+        dragonLastToken = shotInfo.token
+        dragonLastCounter = shotInfo.counter
+        dragonLastShotInfo = shotInfo
+        dragonLastErr = nil
+        dragonBurstFails = 0
+    else
+        dragonFailCount = dragonFailCount + 1
+        dragonBurstFails = dragonBurstFails + 1
+        dragonLastErr = tostring(shotErr)
+        if dragonWarnedErr ~= dragonLastErr then
+            dragonWarnedErr = dragonLastErr
+            warn("[TN Hub][龍炮] 發送失敗:", dragonLastErr)
+        end
+    end
+
+    local heat, over = readDragonHeat(tool, char)
+
+    -- 6) 判斷這輪爆發是否結束：偵測到過熱、連續失敗、或設定的發數用完
+    dragonBurstLeft = dragonBurstLeft - 1
+    local endBurst = false
+    local endReason = ""
+    if over == true then
+        endBurst = true
+        endReason = "偵測到過熱"
+    elseif dragonBurstFails >= DRAGON_BURST_MAX_FAILS then
+        endBurst = true
+        endReason = "連續發送失敗"
+    elseif dragonBurstLeft <= 0 then
+        endBurst = true
+        endReason = "本輪發數用完"
+    end
+
+    if endBurst then
+        if endReason == "本輪發數用完" and over == false then
+            -- 讀得到遊戲過熱狀態且目前還沒過熱：直接接下一輪，不進冷卻
+            dragonBurstActive = true
+            dragonBurstLeft = DRAGON_BURST_SHOTS
+            dragonBurstFails = 0
+            dragonNextShotAt = os.clock() + DRAGON_BURST_INTERVAL
+        else
+            dragonBurstActive = false
+            dragonCooldownStart = os.clock()
+            dragonCoolingUntil = dragonCooldownStart + DRAGON_OVERHEAT_WAIT
+            dragonCooldownLog = 0
+            dragonNextShotAt = 0
+            print(
+                "[TN Hub][龍炮] 爆發結束 -> 等待過熱冷卻",
+                "原因:", endReason,
+                "本輪已發:", DRAGON_BURST_SHOTS - dragonBurstLeft,
+                "等待:", DRAGON_OVERHEAT_WAIT, "秒"
+            )
+        end
+    else
+        dragonNextShotAt = os.clock() + DRAGON_BURST_INTERVAL
+    end
+
+    -- 7) 每秒狀態 log
+    if now - dragonLastLog >= 1 then
+        dragonLastLog = now
+        print(
+            "[TN Hub][龍炮] 自動攻擊中",
+            "目標類型:", targetType,
+            "目標:", targetName,
+            "距離:", math.floor(targetDist),
+            "成功發射:", dragonFireCount,
+            "失敗次數:", dragonFailCount,
+            "序號:", tostring(dragonLastCounter),
+            "token:", tostring(dragonLastToken),
+            "熱度:", tostring(heat),
+            "過熱:", tostring(over),
+            "讀寫:", dragonLastShotInfo and ((dragonLastShotInfo.reader or "?") .. "/" .. (dragonLastShotInfo.writer or "?")) or "?",
+            "錯誤:", tostring(dragonLastErr or "無")
+        )
+    end
+end
+
+task.spawn(function()
+    while true do
+        if _G.TNHub_Session ~= SESSION_ID then break end
+        if dragonAttackEnabled then
+            pcall(runDragonAttack)
+            task.wait(0.02)
+        else
+            task.wait(0.3)
+        end
+    end
+end)
+
+-- 持續監控整個裝備欄（背包＋身上）是否有龍炮：
+-- 沒有龍炮 → 失效模式（開關未開啟時只記錄，不跳通知）
+-- 開關已開啟才發現裝備欄沒有龍炮 → 自動關閉開關、失效模式並跳出提示
+task.spawn(function()
+    while true do
+        if _G.TNHub_Session ~= SESSION_ID then break end
+        if LocalPlayer.Character then
+            local invTool = findDragonToolInInventory()
+            if invTool then
+                dragonInventoryMissingSince = 0
+                if dragonInventoryInvalid then
+                    dragonInventoryInvalid = false
+                    print("[TN Hub][龍炮] 裝備欄已偵測到龍炮，功能恢復可用")
+                end
+            else
+                local nowInv = os.clock()
+                if dragonInventoryMissingSince == 0 then
+                    dragonInventoryMissingSince = nowInv
+                end
+                if nowInv - dragonInventoryMissingSince >= DRAGON_INVENTORY_MISSING_GRACE then
+                    if not dragonInventoryInvalid then
+                        dragonInventoryInvalid = true
+                        print("[TN Hub][龍炮] 裝備欄未偵測到龍炮，功能進入失效模式")
+                    end
+                    if dragonAttackEnabled then
+                        rejectDragonToggleByTool("無", "功能開啟中但裝備欄未偵測到龍炮")
+                    end
+                end
+            end
+        end
+        task.wait(0.25)
+    end
+end)
+
+dragonToggle = TabQuick:Toggle({
+    Title = "開啟龍炮m1攻擊",
+    Value = false,
+    Flag = "dragon_m1",
+    Callback = function(state)
+        if state then
+            -- 只檢查裝備欄有沒有龍炮；有龍炮的話空手或拿其他武器都可以開啟（實際攻擊時才看手上是不是龍炮）
+            -- 裝備欄沒有龍炮：直接失效並把開關關回去並提示
+            local invTool = findDragonToolInInventory()
+            if not invTool then
+                dragonInventoryInvalid = true
+                dragonInventoryMissingSince = 0
+                rejectDragonToggleByTool("無", "裝備欄未偵測到龍炮")
+                return
+            end
+        end
+        dragonAttackEnabled = state
+        if state then
+            dragonFireCount = 0
+            dragonFailCount = 0
+            dragonLastLog = 0
+            dragonLastInitTry = 0
+            dragonLastWaitLog = 0
+            dragonLastNoTargetLog = 0
+            dragonLastToken = nil
+            dragonLastCounter = nil
+            dragonLastErr = nil
+            dragonWarnedErr = nil
+            dragonLastShotInfo = nil
+            dragonBurstActive = false
+            dragonBurstLeft = 0
+            dragonBurstFails = 0
+            dragonBurstCount = 0
+            dragonCoolingUntil = 0
+            dragonCooldownStart = 0
+            dragonCooldownLog = 0
+            dragonNextShotAt = 0
+            logDragonDiagnostics()
+        end
+        print("[TN Hub] 開啟龍炮m1攻擊 ->", state)
+    end,
+})
+
+end
+
+-- ===== 6.13 ESP 总开关（顯示其他玩家的 ID／距離／等級／果實／PvP／安全區／血量條） =====
+-- 每个玩家建立一个 BillboardGui，挂在角色 Head 上方，由上往下依序显示：
+-- 1) 玩家 ID（紅） 2) 與自身距離（黃，單位 m） 3) 玩家等級（白） 4) 目前裝備果實（紅）
+-- 5) PvP 模式：已開啟（紅）「以開啟pvp模式」／未開啟（綠）「未開啟pvp」
+-- 6) 是否在安全區：在安全區（綠）／未在安全區（紅） 7) 血量條（綠）
+do
+
+local ESP_UPDATE_INTERVAL = 0.1
+local ESP_LABEL_W = 170
+local ESP_BAR_W = 150
+local ESP_BAR_H = 9
+local ESP_COLOR_ID = Color3.fromRGB(255, 60, 60)
+local ESP_COLOR_DIST = Color3.fromRGB(255, 230, 0)
+local ESP_COLOR_LEVEL = Color3.fromRGB(255, 255, 255)
+local ESP_COLOR_FRUIT = Color3.fromRGB(255, 60, 60)
+local ESP_COLOR_PVP_ON = Color3.fromRGB(255, 60, 60)
+local ESP_COLOR_PVP_OFF = Color3.fromRGB(0, 220, 90)
+local ESP_COLOR_SAFE_IN = Color3.fromRGB(0, 220, 90)
+local ESP_COLOR_SAFE_OUT = Color3.fromRGB(255, 60, 60)
+local ESP_COLOR_HP = Color3.fromRGB(0, 220, 90)
+local ESP_COLOR_HP_BG = Color3.fromRGB(25, 25, 25)
+
+local espMasterEnabled = false
+local espFolder = nil
+local espEntries = {}
+
+local function createEspFolder()
+    if espFolder and espFolder.Parent then return espFolder end
+    for _, container in ipairs(containers) do
+        pcall(function()
+            local old = container:FindFirstChild("TN_Hub_ESP")
+            if old then old:Destroy() end
+        end)
+    end
+    local folder = Instance.new("Folder")
+    folder.Name = "TN_Hub_ESP"
+    folder.Parent = PlayerGui
+    espFolder = folder
+    return folder
+end
+
+local function makeEspLabel(parent, order, height, color, text)
+    local lbl = Instance.new("TextLabel")
+    lbl.Name = "Label" .. tostring(order)
+    lbl.LayoutOrder = order
+    lbl.Size = UDim2.new(0, ESP_LABEL_W, 0, height)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text or ""
+    lbl.TextColor3 = color
+    lbl.TextSize = 14
+    lbl.Font = Enum.Font.SourceSansBold
+    lbl.TextStrokeTransparency = 0.4
+    lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    lbl.TextXAlignment = Enum.TextXAlignment.Center
+    lbl.Parent = parent
+    return lbl
+end
+
+local function createEspEntry(plr, head)
+    local folder = createEspFolder()
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "ESP_" .. plr.Name
+    billboard.Adornee = head
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.StudsOffset = Vector3.new(0, 2.8, 0)
+    billboard.Size = UDim2.new(0, ESP_LABEL_W, 0, 106)
+    billboard.Parent = folder
+
+    local list = Instance.new("UIListLayout")
+    list.FillDirection = Enum.FillDirection.Vertical
+    list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+    list.Padding = UDim.new(0, 1)
+    list.Parent = billboard
+
+    local idLabel = makeEspLabel(billboard, 1, 15, ESP_COLOR_ID, "")
+    local distLabel = makeEspLabel(billboard, 2, 14, ESP_COLOR_DIST, "")
+    local levelLabel = makeEspLabel(billboard, 3, 14, ESP_COLOR_LEVEL, "")
+    local fruitLabel = makeEspLabel(billboard, 4, 14, ESP_COLOR_FRUIT, "")
+    local pvpLabel = makeEspLabel(billboard, 5, 14, ESP_COLOR_PVP_OFF, "")
+    local safeLabel = makeEspLabel(billboard, 6, 14, ESP_COLOR_SAFE_OUT, "")
+
+    local barBg = Instance.new("Frame")
+    barBg.Name = "HealthBar"
+    barBg.LayoutOrder = 7
+    barBg.Size = UDim2.new(0, ESP_BAR_W, 0, ESP_BAR_H)
+    barBg.BackgroundColor3 = ESP_COLOR_HP_BG
+    barBg.BorderSizePixel = 0
+    barBg.Parent = billboard
+
+    local bgCorner = Instance.new("UICorner")
+    bgCorner.CornerRadius = UDim.new(0, 3)
+    bgCorner.Parent = barBg
+
+    local hpFill = Instance.new("Frame")
+    hpFill.Name = "Fill"
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.BackgroundColor3 = ESP_COLOR_HP
+    hpFill.BorderSizePixel = 0
+    hpFill.Parent = barBg
+
+    local fillCorner = Instance.new("UICorner")
+    fillCorner.CornerRadius = UDim.new(0, 3)
+    fillCorner.Parent = hpFill
+
+    return {
+        billboard = billboard,
+        adornee = head,
+        idLabel = idLabel,
+        distLabel = distLabel,
+        levelLabel = levelLabel,
+        fruitLabel = fruitLabel,
+        pvpLabel = pvpLabel,
+        safeLabel = safeLabel,
+        hpFill = hpFill,
+    }
+end
+
+local function destroyEspEntry(plr, entry)
+    if entry and entry.billboard then
+        entry.billboard:Destroy()
+    end
+    if plr then
+        espEntries[plr] = nil
+    end
+end
+
+local function destroyAllEsp()
+    for plr, entry in pairs(espEntries) do
+        if entry and entry.billboard then
+            entry.billboard:Destroy()
+        end
+        espEntries[plr] = nil
+    end
+    espEntries = {}
+    if espFolder then
+        if espFolder.Parent then espFolder:Destroy() end
+        espFolder = nil
+    end
+    for _, container in ipairs(containers) do
+        pcall(function()
+            local old = container:FindFirstChild("TN_Hub_ESP")
+            if old then old:Destroy() end
+        end)
+    end
+end
+
+local function getEspLevel(plr)
+    local stats = plr:FindFirstChild("leaderstats")
+    local lv = stats and stats:FindFirstChild("Level")
+    if lv and lv:IsA("ValueBase") then
+        return lv.Value
+    end
+    local data = plr:FindFirstChild("Data")
+    local lv2 = data and data:FindFirstChild("Level")
+    if lv2 and lv2:IsA("ValueBase") then
+        return lv2.Value
+    end
+    return nil
+end
+
+local function getEspFruit(plr)
+    local data = plr:FindFirstChild("Data")
+    local fruit = data and data:FindFirstChild("DevilFruit")
+    if fruit and fruit:IsA("ValueBase") and type(fruit.Value) == "string" and fruit.Value ~= "" then
+        return fruit.Value
+    end
+    return nil
+end
+
+-- 診斷用：每位玩家只印一次 PvP 判定來源與屬性清單到主控台
+local espPvpDiagDone = {}
+
+-- 將屬性值轉成布林：支援 boolean、數字（0=false、其他=true）與常見字串
+local function espNormalizeBool(v)
+    if type(v) == "boolean" then return v end
+    if type(v) == "number" then return v ~= 0 end
+    if type(v) == "string" then
+        local l = string.lower(v)
+        if l == "true" or l == "1" or l == "on" or l == "yes" or l == "enabled" then return true end
+        if l == "false" or l == "0" or l == "off" or l == "no" or l == "disabled" then return false end
+    end
+    return nil
+end
+
+-- 依名稱給 PvP 欄位優先度：PvpDisabled 最優先，其次 PvpEnabled、Pvp，再來其他含 pvp 的欄位
+local function espPvpPriority(name)
+    local low = string.lower(tostring(name))
+    if string.find(low, "pvp", 1, true) == nil then return 0 end
+    for _, bad in ipairs({
+        "cooldown", "timer", "time", "until", "last", "count",
+        "kills", "level", "range", "delay", "tick",
+    }) do
+        if string.find(low, bad, 1, true) ~= nil then return 0 end
+    end
+    if low == "pvpdisabled" or low == "pvp_disabled" or low == "disablepvp" or low == "disable_pvp" then
+        return 100
+    end
+    if low == "pvpenabled" or low == "pvp_enabled" or low == "enablepvp" or low == "enable_pvp" then
+        return 96
+    end
+    if low == "pvp" or low == "inpvp" or low == "in_pvp" or low == "ispvp" or low == "is_pvp"
+       or low == "pvpstate" or low == "pvp_state" then
+        return 90
+    end
+    if string.find(low, "disable", 1, true) ~= nil then return 80 end
+    return 50
+end
+
+-- 判斷玩家是否開啟 PvP 模式：
+-- 同時掃描玩家與角色的屬性、ValueBase（最多往下 3 層），全部收集後依優先度挑選，
+-- 不再因為先掃到其他含 pvp 的欄位就停止；名稱含 disable（例如 PvpDisabled）則反相解讀。
+local function isEspPvpEnabled(plr, char)
+    local best = nil
+
+    local function consider(name, raw, locationRank, source)
+        local priority = espPvpPriority(name)
+        if priority <= 0 then return end
+        local b = espNormalizeBool(raw)
+        if b == nil then return end
+        local low = string.lower(tostring(name))
+        local enabled = b
+        if string.find(low, "disable", 1, true) ~= nil then
+            enabled = not b
+        end
+        local score = priority * 100 + locationRank
+        if best == nil or score > best.score then
+            best = {
+                score = score,
+                enabled = enabled,
+                name = tostring(name),
+                raw = raw,
+                source = source,
+            }
+        end
+    end
+
+    local function inspect(inst, depth, sourceName, locationRank)
+        if not inst or depth > 3 then return end
+        local ok, attrs = pcall(function() return inst:GetAttributes() end)
+        if ok and type(attrs) == "table" then
+            for name, val in pairs(attrs) do
+                consider(name, val, locationRank, sourceName .. "屬性")
+            end
+        end
+        local okC, children = pcall(function() return inst:GetChildren() end)
+        if not okC or not children then return end
+        for _, d in ipairs(children) do
+            if d:IsA("ValueBase") then
+                consider(d.Name, d.Value, locationRank - 5, sourceName .. "." .. d.Name)
+            elseif d:IsA("Folder") or d:IsA("Configuration") or d:IsA("Model") then
+                inspect(d, depth + 1, sourceName .. "." .. d.Name, locationRank - 5)
+            end
+        end
+    end
+
+    pcall(function()
+        -- 玩家屬性優先於角色屬性（PvpDisabled 通常在 Player 上）
+        inspect(plr, 0, "玩家", 50)
+        if char then
+            inspect(char, 0, "角色", 40)
+        end
+    end)
+
+    if best ~= nil then
+        if not espPvpDiagDone[plr] then
+            espPvpDiagDone[plr] = true
+            print(
+                "[TN Hub][ESP][PvP] 玩家:", plr.Name,
+                "採用:", best.source .. "." .. best.name,
+                "原始值:", tostring(best.raw),
+                "判定:", best.enabled and "開啟" or "未開啟"
+            )
+        end
+        return best.enabled == true
+    end
+
+    -- 找不到任何 PvP 欄位時，每位玩家印一次玩家與角色屬性清單，方便對齊實際欄位
+    if not espPvpDiagDone[plr] then
+        espPvpDiagDone[plr] = true
+        local plrAttrs, charAttrs = {}, {}
+        pcall(function()
+            for k, v in pairs(plr:GetAttributes()) do
+                table.insert(plrAttrs, tostring(k) .. "=" .. tostring(v))
+            end
+        end)
+        pcall(function()
+            if char then
+                for k, v in pairs(char:GetAttributes()) do
+                    table.insert(charAttrs, tostring(k) .. "=" .. tostring(v))
+                end
+            end
+        end)
+        warn(
+            "[TN Hub][ESP][PvP診斷] 找不到可判讀的 PvP 欄位，暫以開啟處理",
+            "玩家:", plr.Name,
+            "玩家屬性:", #plrAttrs > 0 and table.concat(plrAttrs, ", ") or "無",
+            "角色屬性:", #charAttrs > 0 and table.concat(charAttrs, ", ") or "無"
+        )
+    end
+
+    -- Blox Fruits 的其他腳本以「沒有 PvpDisabled 或 PvpDisabled=false」代表可 PvP；
+    -- 完全沒有欄位時沿用這個慣例，視為已開啟。
+    return true
+end
+
+-- 遞迴檢查屬性／ValueBase 是否標示在安全區（InSafeZone、SafeZone 等，支援各種值型態）
+local function espAttrSaysSafe(inst, depth)
+    if not inst or depth > 3 then return false end
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if ok and type(attrs) == "table" then
+        for name, val in pairs(attrs) do
+            local low = string.lower(tostring(name))
+            if string.find(low, "safezone", 1, true) ~= nil
+               and espNormalizeBool(val) == true then
+                return true
+            end
+        end
+    end
+    local okC, children = pcall(function() return inst:GetChildren() end)
+    if not okC or not children then return false end
+    for _, d in ipairs(children) do
+        if d:IsA("ValueBase") then
+            local low = string.lower(d.Name)
+            if string.find(low, "safezone", 1, true) ~= nil
+               and espNormalizeBool(d.Value) == true then
+                return true
+            end
+        elseif d:IsA("Folder") or d:IsA("Configuration") or d:IsA("Model") then
+            if espAttrSaysSafe(d, depth + 1) then return true end
+        end
+    end
+    return false
+end
+
+-- Blox Fruits 的安全區實際位置：workspace._WorldOrigin.SafeZones 內的 BasePart
+-- 這是遊戲世界資料，對手在安全區時屬性不一定會同步到其他玩家，所以另外用位置判斷。
+local espSafeZonePartsCache = {}
+local espSafeZoneCacheAt = 0
+
+local function getEspSafeZoneParts()
+    local now = os.clock()
+    if now - espSafeZoneCacheAt >= 1.0 then
+        espSafeZoneCacheAt = now
+        local parts = {}
+        pcall(function()
+            local origin = workspace:FindFirstChild("_WorldOrigin")
+            local zones = origin and origin:FindFirstChild("SafeZones")
+            if not zones then return end
+            for _, d in ipairs(zones:GetChildren()) do
+                if d:IsA("BasePart") then
+                    parts[#parts + 1] = d
+                elseif d:IsA("Model") then
+                    for _, p in ipairs(d:GetDescendants()) do
+                        if p:IsA("BasePart") then
+                            parts[#parts + 1] = p
+                        end
+                    end
+                end
+            end
+        end)
+        espSafeZonePartsCache = parts
+    end
+    return espSafeZonePartsCache
+end
+
+-- 判斷玩家是否在安全區：
+-- 1) 玩家／角色屬性與 BoolValue（InSafeZone 等）
+-- 2) 位置：在 _WorldOrigin.SafeZones 標記點 400 距離內，或位於該 BasePart 的範圍盒內
+local function isEspInSafeZone(plr, char)
+    if espAttrSaysSafe(plr, 0) or espAttrSaysSafe(char, 0) then
+        return true
+    end
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local pos = root.Position
+    for _, part in ipairs(getEspSafeZoneParts()) do
+        if part and part.Parent then
+            local delta = part.Position - pos
+            if delta.Magnitude <= 400 then
+                return true
+            end
+            local ok, localPos = pcall(function() return part.CFrame:PointToObjectSpace(pos) end)
+            if ok and localPos then
+                local half = part.Size * 0.5
+                if math.abs(localPos.X) <= half.X
+                   and math.abs(localPos.Y) <= half.Y
+                   and math.abs(localPos.Z) <= half.Z then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function refreshEsp()
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local myPos = myRoot and myRoot.Position or nil
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local char = plr.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local head = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart"))
+            local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head"))
+            local entry = espEntries[plr]
+
+            if not head or not hum then
+                if entry and entry.billboard then
+                    entry.billboard.Enabled = false
+                end
+            else
+                if not entry or entry.adornee ~= head or entry.adornee.Parent == nil then
+                    if entry and entry.billboard then
+                        entry.billboard:Destroy()
+                    end
+                    entry = createEspEntry(plr, head)
+                    espEntries[plr] = entry
+                end
+
+                local alive = hum.Health > 0
+                entry.billboard.Enabled = alive
+
+                entry.idLabel.Text = plr.Name
+
+                if myPos and root then
+                    local dist = (root.Position - myPos).Magnitude
+                    entry.distLabel.Text = string.format("%dm", math.floor(dist + 0.5))
+                else
+                    entry.distLabel.Text = "--m"
+                end
+
+                local lv = getEspLevel(plr)
+                entry.levelLabel.Text = lv ~= nil and ("等級: " .. tostring(lv)) or "等級: ?"
+
+                local fruit = getEspFruit(plr)
+                entry.fruitLabel.Text = fruit ~= nil and ("果實: " .. fruit) or "果實: 無"
+
+                local pvpOn = isEspPvpEnabled(plr, char)
+                entry.pvpLabel.Text = pvpOn and "以開啟pvp模式" or "未開啟pvp"
+                entry.pvpLabel.TextColor3 = pvpOn and ESP_COLOR_PVP_ON or ESP_COLOR_PVP_OFF
+
+                local inSafe = isEspInSafeZone(plr, char)
+                entry.safeLabel.Text = inSafe and "在安全區" or "未在安全區"
+                entry.safeLabel.TextColor3 = inSafe and ESP_COLOR_SAFE_IN or ESP_COLOR_SAFE_OUT
+
+                local maxHp = math.max(hum.MaxHealth, 1)
+                local ratio = math.clamp(hum.Health / maxHp, 0, 1)
+                entry.hpFill.Size = UDim2.new(ratio, 0, 1, 0)
+            end
+        end
+    end
+
+    -- 玩家離開或角色已不在遊戲中：移除對應的 BillboardGui
+    for plr, entry in pairs(espEntries) do
+        if plr == LocalPlayer or plr.Parent == nil then
+            destroyEspEntry(plr, entry)
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        if _G.TNHub_Session ~= SESSION_ID then break end
+        if espMasterEnabled then
+            pcall(refreshEsp)
+            task.wait(ESP_UPDATE_INTERVAL)
+        else
+            if next(espEntries) ~= nil or espFolder ~= nil then
+                pcall(destroyAllEsp)
+            end
+            task.wait(0.3)
+        end
+    end
+end)
+
+TabVisual:Divider()
+
+TabVisual:Toggle({
+    Title = "ESP總開關",
+    Desc = "顯示其他玩家的 ID、距離、等級、果實與血量",
+    Value = false,
+    Flag = "esp",
+    Callback = function(state)
+        espMasterEnabled = state
+        if state then
+            pcall(createEspFolder)
+            pcall(refreshEsp)
+        else
+            pcall(destroyAllEsp)
+        end
+        print("[TN Hub] ESP總開關 ->", state)
+    end,
+})
+
+end
+
+-- ===== 6.14 自動保存配置（設置 Tab） =====
+-- 所有開關都帶 Flag 並註冊到同一個 WindUI 設定檔（TN_AutoSave）；
+-- 開啟「自動保存配置」後，會把開關狀態（含飛行開關）與飛行速度／速度限制／跳躍高度／快速攻擊範圍存進設定檔，
+-- 飛行面板只保存速度，面板生成位置維持程式內固定的 SPAWN_SCALE_X/Y，不保存位置；
+-- 下次注入時由 WindUI 自動載入開關，並在腳本啟動 1.5 秒後補套用四個數值，成功載入時跳通知。
+do
+    local AUTO_SAVE_SETTLE = 1.5
+    local AUTO_SAVE_POLL_INTERVAL = 0.5
+    local tnAutoSaveEnabled = false
+    local tnAutoSaveReady = false
+    local tnLastSavedSnapshot = nil
+
+    local function tnGetConfigSnapshot()
+        local snap = {}
+        if type(tnAutoConfig) == "table" and type(tnAutoConfig.Elements) == "table" then
+            for flag, element in pairs(tnAutoConfig.Elements) do
+                snap[flag] = element.Value
+            end
+        end
+        snap["#flySpeed"] = flySpeed
+        snap["#speedLimitValue"] = speedLimitValue
+        snap["#jumpLimitValue"] = jumpLimitValue
+        snap["#attackRangeValue"] = attackRangeValue
+        return snap
+    end
+
+    local function tnSnapshotsEqual(a, b)
+        if not a or not b then return false end
+        for k, v in pairs(a) do
+            if b[k] ~= v then return false end
+        end
+        for k, v in pairs(b) do
+            if a[k] ~= v then return false end
+        end
+        return true
+    end
+
+    local function tnSaveConfig(silent)
+        if type(tnAutoConfig) ~= "table" or type(tnAutoConfig.Save) ~= "function" then
+            return false
+        end
+        pcall(function()
+            tnAutoConfig:Set("fly_speed", flySpeed)
+            tnAutoConfig:Set("speed_limit_value", speedLimitValue)
+            tnAutoConfig:Set("jump_limit_value", jumpLimitValue)
+            tnAutoConfig:Set("attack_range_value", attackRangeValue)
+        end)
+        local ok, err = pcall(function()
+            tnAutoConfig:Save()
+        end)
+        if not ok then
+            warn("[TN Hub][自動保存] 儲存失敗: " .. tostring(err))
+            return false
+        end
+        tnLastSavedSnapshot = tnGetConfigSnapshot()
+        if not silent then
+            print("[TN Hub][自動保存] 已儲存目前配置")
+        end
+        return true
+    end
+
+    -- 飛行速度、飛行開關變動時，短暫延遲後立即存檔（避免拖動加速時每一幀都寫檔）
+    local tnSaveScheduled = false
+    local function tnScheduleSave()
+        if not (tnAutoSaveEnabled and tnAutoSaveReady and tnAutoConfig) then return end
+        if tnSaveScheduled then return end
+        tnSaveScheduled = true
+        task.delay(0.35, function()
+            tnSaveScheduled = false
+            if not (tnAutoSaveEnabled and tnAutoSaveReady and tnAutoConfig) then return end
+            local snap = tnGetConfigSnapshot()
+            if not tnSnapshotsEqual(snap, tnLastSavedSnapshot) then
+                tnSaveConfig(false)
+            end
+        end)
+    end
+    tnRequestConfigSave = tnScheduleSave
+
+    local function tnApplySavedNumbers()
+        if type(tnAutoConfig) ~= "table" or type(tnAutoConfig.Get) ~= "function" then
+            return
+        end
+        local savedFly, savedSpeed, savedJump, savedRange = nil, nil, nil, nil
+        pcall(function()
+            savedFly = tnAutoConfig:Get("fly_speed")
+            savedSpeed = tnAutoConfig:Get("speed_limit_value")
+            savedJump = tnAutoConfig:Get("jump_limit_value")
+            savedRange = tnAutoConfig:Get("attack_range_value")
+        end)
+        if type(savedFly) == "number" then
+            setFlySpeed(savedFly)
+        end
+        if type(savedSpeed) == "number" then
+            speedLimitValue = clampSpeedLimit(savedSpeed)
+            if speedLimitBox then speedLimitBox.Text = tostring(speedLimitValue) end
+            if speedLimitEnabled then applySpeedLimit() end
+        end
+        if type(savedJump) == "number" then
+            jumpLimitValue = clampJumpLimit(savedJump)
+            if jumpLimitBox then jumpLimitBox.Text = tostring(jumpLimitValue) end
+            if jumpLimitEnabled then applyJumpLimit() end
+        end
+        if type(savedRange) == "number" then
+            attackRangeValue = clampAttackRange(savedRange)
+        end
+    end
+
+    TabSettings:Divider()
+
+    TabSettings:Toggle({
+        Title = "自動保存配置",
+        Desc = "開啟後自動保存開關與速度、跳躍、攻擊範圍數值，下次注入自動套用",
+        Value = false,
+        Flag = "auto_save_config",
+        Callback = function(state)
+            tnAutoSaveEnabled = state
+            print("[TN Hub] 自動保存配置 ->", state)
+            if not tnAutoSaveReady then return end
+            if state then
+                tnSaveConfig(false)
+            else
+                -- 關閉時也存一次，把「自動保存配置 = 關」記下來；之後不再自動存
+                tnSaveConfig(true)
+            end
+        end,
+    })
+
+    task.spawn(function()
+        task.wait(AUTO_SAVE_SETTLE)
+        if _G.TNHub_Session ~= SESSION_ID then return end
+
+        -- WindUI 的自動載入約在 0.5 秒時套用完開關，這裡再補上三個數值
+        if tnAutoConfig then
+            tnApplySavedNumbers()
+        end
+        tnAutoSaveReady = true
+        tnLastSavedSnapshot = tnGetConfigSnapshot()
+        if tnAutoSaveEnabled and tnAutoConfig then
+            tnSaveConfig(true)
+        end
+
+        -- 有舊配置且已成功載入時，跳出「配置加載成功」通知
+        local tnConfigLoaded = false
+        if tnAutoConfigHadSavedFile and type(tnAutoConfig) == "table"
+           and type(tnAutoConfig.Get) == "function" then
+            pcall(function()
+                tnConfigLoaded = tnAutoConfig:Get("fly_speed") ~= nil
+            end)
+        end
+        if tnConfigLoaded then
+            pcall(function()
+                WindUI:Notify({
+                    Title = "配置加載成功！",
+                    Content = "以還原上次退出前設定",
+                    Duration = 3,
+                    Icon = "check-circle",
+                })
+            end)
+        end
+
+        while true do
+            if _G.TNHub_Session ~= SESSION_ID then break end
+            task.wait(AUTO_SAVE_POLL_INTERVAL)
+            if tnAutoSaveEnabled and tnAutoConfig then
+                local snap = tnGetConfigSnapshot()
+                if not tnSnapshotsEqual(snap, tnLastSavedSnapshot) then
+                    tnSaveConfig(false)
+                end
+            end
+        end
+    end)
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(0.2)
+    if flyActive then
+        flyCharacter = LocalPlayer.Character
+        setupFlyPhysics()
+    end
+end)
+
+-- ===== 7. 自定义悬浮按钮（正确样式） =====
+
+local floatGui = Instance.new("ScreenGui")
+floatGui.Name = "TN_Hub_FloatButton"
+floatGui.ResetOnSpawn = false
+floatGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+floatGui.DisplayOrder = 999
+floatGui.Parent = PlayerGui
+
+local BTN_W, BTN_H = 110, 38
+
+local floatBtn = Instance.new("TextButton")
+floatBtn.Name = "FloatBtn"
+floatBtn.Size = UDim2.new(0, BTN_W, 0, BTN_H)
+floatBtn.Position = UDim2.new(0.5, -BTN_W / 2, 0, 16)
+floatBtn.BackgroundColor3 = Color3.fromHex("#0c110c")
+floatBtn.AutoButtonColor = false
+floatBtn.Text = "TN Hub"
+floatBtn.TextColor3 = Color3.fromHex("#FFFFFF")
+floatBtn.TextSize = 16
+floatBtn.Font = Enum.Font.SourceSansBold
+floatBtn.Parent = floatGui
+
+local floatCorner = Instance.new("UICorner")
+floatCorner.CornerRadius = UDim.new(1, 0)
+floatCorner.Parent = floatBtn
+
+local floatStroke = Instance.new("UIStroke")
+floatStroke.Thickness = 2
+floatStroke.Color = Color3.fromHex("#1f2a1f")
+floatStroke.Parent = floatBtn
+
+-- ===== 8. 定位 WindUI 主窗口（排除悬浮按钮与飞行面板） =====
+
+local windScreenGui = nil
+local mainFrame = nil
+
+local function isFloatGui(sg)
+    return sg == floatGui
+        or sg.Name == "TN_Hub_FloatButton"
+        or sg == flyPanelGui
+        or sg.Name == "TN_Hub_FlightPanel"
+end
+
+local function isActuallyVisible(obj)
+    local cur = obj
+    while cur and cur ~= game do
+        if cur:IsA("GuiObject") and cur.Visible == false then
+            return false
+        end
+        if cur:IsA("CanvasGroup") and cur.GroupTransparency >= 0.99 then
+            return false
+        end
+        if cur:IsA("ScreenGui") and cur.Enabled == false then
+            return false
+        end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function findMainWindow()
+    for _, container in ipairs(containers) do
+        local okChild, children = pcall(function() return container:GetChildren() end)
+        if okChild and children then
+            for _, obj in ipairs(children) do
+                local screens = {}
+                if obj:IsA("ScreenGui") and not isFloatGui(obj) then
+                    table.insert(screens, obj)
+                elseif obj:IsA("Folder") then
+                    local okDesc, descs = pcall(function() return obj:GetDescendants() end)
+                    if okDesc and descs then
+                        for _, d in ipairs(descs) do
+                            if d:IsA("ScreenGui") and not isFloatGui(d) then
+                                table.insert(screens, d)
+                            end
+                        end
+                    end
+                end
+
+                for _, sg in ipairs(screens) do
+                    local okDesc, descs = pcall(function() return sg:GetDescendants() end)
+                    if okDesc and descs then
+                        local featureFound = false
+                        for _, d in ipairs(descs) do
+                            if d:IsA("TextLabel") or d:IsA("TextButton") then
+                                local t = d.Text or ""
+                                if t == "快速攻击开关" or t == "主要功能" or t == "快速攻擊" or t == "FOV" or t == "ESP" or t == "杂项" then
+                                    featureFound = true
+                                    break
+                                end
+                            end
+                        end
+
+                        if featureFound then
+                            local bestFrame = nil
+                            local bestArea = 0
+                            for _, d in ipairs(descs) do
+                                if d:IsA("Frame") or d:IsA("CanvasGroup") then
+                                    local sz = d.AbsoluteSize
+                                    local area = sz.X * sz.Y
+                                    if sz.X >= 250 and sz.Y >= 250 and area > bestArea then
+                                        bestArea = area
+                                        bestFrame = d
+                                    end
+                                end
+                            end
+
+                            if bestFrame then
+                                windScreenGui = sg
+                                mainFrame = bestFrame
+                                return true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+for _ = 1, 40 do
+    if findMainWindow() then break end
+    task.wait(0.05)
+end
+
+local function isMainWindowVisible()
+    if not windScreenGui or not windScreenGui.Parent then return false end
+    if windScreenGui.Enabled == false then return false end
+    if not mainFrame or not mainFrame.Parent then return false end
+    if not isActuallyVisible(mainFrame) then return false end
+    local sz = mainFrame.AbsoluteSize
+    if sz.X < 100 or sz.Y < 100 then return false end
+    return true
+end
+
+local function destroyFloat()
+    if floatGui and floatGui.Parent then
+        floatGui.Enabled = false
+        floatGui:Destroy()
+    end
+end
+
+local function closeMainWindow()
+    if type(Window) == "table" then
+        if type(Window.Close) == "function" then
+            pcall(function() Window:Close() end)
+        elseif type(Window.Toggle) == "function" and isMainWindowVisible() then
+            pcall(function() Window:Toggle() end)
+        end
+    end
+    if mainFrame and mainFrame.Parent then
+        mainFrame.Visible = false
+    end
+end
+
+local function openMainWindow()
+    if isMainWindowVisible() then return end
+    if type(Window) == "table" then
+        if type(Window.Open) == "function" then
+            pcall(function() Window:Open() end)
+        elseif type(Window.Toggle) == "function" then
+            pcall(function() Window:Toggle() end)
+        end
+    end
+    if windScreenGui then windScreenGui.Enabled = true end
+    if mainFrame then mainFrame.Visible = true end
+end
+
+-- ===== 9. 标题栏三按钮绑定（最右 X、中间放大、最左 -） =====
+
+local boundTitleButtons = {}
+local xPending = false
+local xClickTime = 0
+local buttonsBeforeX = {}
+local boundDialogButtons = {}
+
+local function captureVisibleButtons()
+    local snap = {}
+    for _, c in ipairs(containers) do
+        local okChild, children = pcall(function() return c:GetChildren() end)
+        if okChild and children then
+            for _, obj in ipairs(children) do
+                local screens = {}
+                if obj:IsA("ScreenGui") and not isFloatGui(obj) then
+                    table.insert(screens, obj)
+                elseif obj:IsA("Folder") then
+                    local okDesc, descs = pcall(function() return obj:GetDescendants() end)
+                    if okDesc and descs then
+                        for _, d in ipairs(descs) do
+                            if d:IsA("ScreenGui") and not isFloatGui(d) then
+                                table.insert(screens, d)
+                            end
+                        end
+                    end
+                end
+
+                for _, sg in ipairs(screens) do
+                    local okDesc, descs = pcall(function() return sg:GetDescendants() end)
+                    if okDesc and descs then
+                        for _, d in ipairs(descs) do
+                            if d:IsA("GuiButton") and isActuallyVisible(d) then
+                                snap[d] = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return snap
+end
+
+local function bindTitlebarButtons()
+    if not windScreenGui or not windScreenGui.Parent then return end
+    if not mainFrame or not mainFrame.Parent then return end
+    if not isMainWindowVisible() then return end
+
+    local baseY = mainFrame.AbsolutePosition.Y
+    local baseX = mainFrame.AbsolutePosition.X
+    local width = mainFrame.AbsoluteSize.X
+
+    local candidates = {}
+    local okDesc, descs = pcall(function() return mainFrame:GetDescendants() end)
+    if not okDesc or not descs then return end
+
+    for _, d in ipairs(descs) do
+        if d:IsA("GuiButton") and isActuallyVisible(d)
+           and d.AbsoluteSize.X > 0 and d.AbsoluteSize.Y > 0 then
+            local pos = d.AbsolutePosition
+            local sz = d.AbsoluteSize
+            local cy = pos.Y + sz.Y / 2
+            local cx = pos.X + sz.X / 2
+
+            if cy >= baseY - 5 and cy <= baseY + 55 and cx >= baseX + width * 0.5 then
+                table.insert(candidates, { btn = d, cx = cx })
+            end
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        return a.cx > b.cx
+    end)
+
+    local count = math.min(3, #candidates)
+    for i = 1, count do
+        local btn = candidates[i].btn
+        local role = (i == 1) and "X" or ((i == 3) and "MIN" or "MAX")
+
+        if not boundTitleButtons[btn] then
+            boundTitleButtons[btn] = role
+
+            local function onXPressed()
+                if not xPending then
+                    xPending = true
+                    xClickTime = os.clock()
+                    buttonsBeforeX = captureVisibleButtons()
+                end
+            end
+
+            if role == "X" then
+                btn.InputBegan:Connect(function(inp)
+                    if inp.UserInputType == Enum.UserInputType.MouseButton1
+                       or inp.UserInputType == Enum.UserInputType.Touch then
+                        onXPressed()
+                    end
+                end)
+                btn.MouseButton1Click:Connect(onXPressed)
+                btn.Activated:Connect(onXPressed)
+            end
+        end
+    end
+end
+
+-- ===== 10. 确认框识别 =====
+
+local function isConfirmText(d)
+    local txt = ""
+    if d:IsA("TextButton") or d:IsA("TextLabel") then
+        txt = d.Text or ""
+    end
+    local low = txt:lower()
+    local name = (d.Name or ""):lower()
+    return string.find(low, "确认", 1, true) ~= nil
+        or string.find(low, "確定", 1, true) ~= nil
+        or string.find(low, "确定", 1, true) ~= nil
+        or string.find(low, "是", 1, true) ~= nil
+        or low == "yes" or low == "confirm" or low == "ok" or low == "okay"
+        or string.find(name, "confirm", 1, true) ~= nil
+        or string.find(name, "yes", 1, true) ~= nil
+end
+
+local function isCancelText(d)
+    local txt = ""
+    if d:IsA("TextButton") or d:IsA("TextLabel") then
+        txt = d.Text or ""
+    end
+    local low = txt:lower()
+    local name = (d.Name or ""):lower()
+    return string.find(low, "取消", 1, true) ~= nil
+        or string.find(low, "否", 1, true) ~= nil
+        or low == "cancel" or low == "no" or low == "back"
+        or string.find(name, "cancel", 1, true) ~= nil
+end
+
+local function scanXDialog()
+    if not xPending then return end
+
+    if not isMainWindowVisible() then
+        xPending = false
+        destroyFloat()
+        return
+    end
+
+    local newButtons = {}
+    for _, c in ipairs(containers) do
+        local okChild, children = pcall(function() return c:GetChildren() end)
+        if okChild and children then
+            for _, obj in ipairs(children) do
+                local screens = {}
+                if obj:IsA("ScreenGui") and not isFloatGui(obj) then
+                    table.insert(screens, obj)
+                elseif obj:IsA("Folder") then
+                    local okDesc, descs = pcall(function() return obj:GetDescendants() end)
+                    if okDesc and descs then
+                        for _, d in ipairs(descs) do
+                            if d:IsA("ScreenGui") and not isFloatGui(d) then
+                                table.insert(screens, d)
+                            end
+                        end
+                    end
+                end
+
+                for _, sg in ipairs(screens) do
+                    local okDesc, descs = pcall(function() return sg:GetDescendants() end)
+                    if okDesc and descs then
+                        for _, d in ipairs(descs) do
+                            if d:IsA("GuiButton") and isActuallyVisible(d)
+                               and d.AbsoluteSize.X > 0
+                               and not boundTitleButtons[d]
+                               and not buttonsBeforeX[d] then
+                                table.insert(newButtons, d)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if #newButtons > 0 then
+        local confirmBtn = nil
+        local cancelBtn = nil
+
+        for _, btn in ipairs(newButtons) do
+            if not confirmBtn and isConfirmText(btn) then
+                confirmBtn = btn
+            elseif not cancelBtn and isCancelText(btn) then
+                cancelBtn = btn
+            end
+        end
+
+        if not confirmBtn then
+            table.sort(newButtons, function(a, b)
+                return (a.AbsolutePosition.X + a.AbsoluteSize.X / 2) >
+                       (b.AbsolutePosition.X + b.AbsoluteSize.X / 2)
+            end)
+            confirmBtn = newButtons[1]
+            if #newButtons >= 2 and not cancelBtn then
+                cancelBtn = newButtons[#newButtons]
+            end
+        end
+
+        if confirmBtn and not boundDialogButtons[confirmBtn] then
+            boundDialogButtons[confirmBtn] = "CONFIRM"
+            local function onConfirm()
+                xPending = false
+                destroyFloat()
+                closeMainWindow()
+            end
+            confirmBtn.MouseButton1Click:Connect(onConfirm)
+            confirmBtn.Activated:Connect(onConfirm)
+        end
+
+        if cancelBtn and cancelBtn ~= confirmBtn and not boundDialogButtons[cancelBtn] then
+            boundDialogButtons[cancelBtn] = "CANCEL"
+            local function onCancel()
+                xPending = false
+            end
+            cancelBtn.MouseButton1Click:Connect(onCancel)
+            cancelBtn.Activated:Connect(onCancel)
+        end
+    end
+
+    if os.clock() - xClickTime > 10 then
+        xPending = false
+    end
+end
+
+-- ===== 11. 后台扫描 =====
+task.spawn(function()
+    while true do
+        if _G.TNHub_Session ~= SESSION_ID then break end
+        task.wait(xPending and 0.05 or 0.2)
+
+        if not windScreenGui or not windScreenGui.Parent or not mainFrame or not mainFrame.Parent then
+            findMainWindow()
+        end
+
+        if windScreenGui and windScreenGui.Parent and mainFrame and mainFrame.Parent then
+            bindTitlebarButtons()
+        end
+
+        if xPending then
+            scanXDialog()
+        end
+    end
+end)
+
+-- ===== 12. 悬浮胶囊点击 =====
+local function handleFloatClick()
+    if xPending then return end
+
+    if isMainWindowVisible() then
+        closeMainWindow()
+    else
+        openMainWindow()
+    end
+end
+
+-- ===== 13. 悬浮胶囊拖动／点击 =====
+local pressing = false
+local dragging = false
+local moved = false
+local startInputPos = nil
+local startBtnPos = nil
+local MOVE_THRESHOLD = 2
+
+floatBtn.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+       and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+
+    pressing = true
+    dragging = false
+    moved = false
+    startInputPos = input.Position
+    startBtnPos = floatBtn.Position
+
+    local ended = false
+    local endedConn
+
+    local function finish()
+        if ended then return end
+        ended = true
+        pressing = false
+        dragging = false
+        if endedConn then
+            endedConn:Disconnect()
+            endedConn = nil
+        end
+        if not moved then
+            handleFloatClick()
+        end
+    end
+
+    input.Changed:Connect(function()
+        if input.UserInputState == Enum.UserInputState.End then
+            finish()
+        end
+    end)
+
+    endedConn = UIS.InputEnded:Connect(function(endInput)
+        if endInput == input then
+            finish()
+        end
+    end)
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if not pressing then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseMovement
+       and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+    if not startInputPos or not startBtnPos then return end
+
+    local delta = input.Position - startInputPos
+
+    if not dragging and delta.Magnitude > MOVE_THRESHOLD then
+        dragging = true
+        moved = true
+    end
+
+    if dragging then
+        floatBtn.Position = UDim2.new(
+            startBtnPos.X.Scale, startBtnPos.X.Offset + delta.X,
+            startBtnPos.Y.Scale, startBtnPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+-- ===== 14. 右下角通知（3秒） =====
+pcall(function()
+    WindUI:Notify({
+        Title = "脚本加载成功！",
+        Content = "欢迎使用TN hub",
+        Duration = 3,
+        Icon = "check-circle",
+    })
+end)
+
+print("[TN Hub] UI 骨架 v2.6 加载完成")
