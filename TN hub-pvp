@@ -1,5 +1,5 @@
 -- ============================================
--- TN Hub - WindUI 骨架 v2.6
+-- TN Hub - WindUI 骨架 v2.7
 -- 作者: Tianyilian
 -- ============================================
 
@@ -94,7 +94,7 @@ local Window = WindUI:CreateWindow({
     },
 })
 
--- ===== 3.5 自动保存配置：建立 WindUI 配置（所有开关用 Flag 注册到这里） =====
+-- ===== 3.5 自动保存配置 =====
 local tnAutoConfig = nil
 local tnAutoConfigHadSavedFile = false
 local tnRequestConfigSave = nil
@@ -107,7 +107,6 @@ local function createTnAutoConfig()
     end)
     if okCfg and type(cfg) == "table" then
         tnAutoConfig = cfg
-        -- 在 WindUI 約 0.5 秒後自動 Load 之前，先記住這次啟動是否已有舊配置
         pcall(function()
             if type(isfile) == "function" and type(cfg.Path) == "string" and isfile(cfg.Path) then
                 tnAutoConfigHadSavedFile = true
@@ -150,7 +149,6 @@ end
 
 attackRangeValue = clampAttackRange(attackRangeValue)
 
--- 取得模型包圍盒（由模型內所有 BasePart 算出），用來把「人偶的體積」算進攻擊範圍
 local function getFastAttackModelBox(model)
     local ok, boxCF, boxSize = pcall(function()
         return model:GetBoundingBox()
@@ -161,7 +159,6 @@ local function getFastAttackModelBox(model)
     return nil, nil
 end
 
--- 自己到模型包圍盒「最近表面」的距離；人偶越大，這個距離會比到中心的距離小越多，等於用體積放大範圍
 local function distanceToFastAttackBox(myPos, model)
     local boxCF, boxSize = getFastAttackModelBox(model)
     if not boxCF or not boxSize then return nil end
@@ -173,7 +170,6 @@ local function distanceToFastAttackBox(myPos, model)
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
--- 找目標模型上離自己最近的 BasePart 當命中部件；只用 Root 的話，大型人偶的中心會比身體邊緣遠很多
 local function getNearestFastAttackPart(model, myPos, fallback)
     local bestPart, bestDist = nil, math.huge
 
@@ -186,7 +182,6 @@ local function getNearestFastAttackPart(model, myPos, fallback)
         end
     end
 
-    -- 先找模型直屬的 BasePart（身體、四肢），找不到再往子孫層找
     for _, d in ipairs(model:GetChildren()) do
         consider(d)
     end
@@ -216,7 +211,6 @@ local function getNearbyEnemies()
                 local root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Head")
                 if hum and hum.Health > 0 and root then
                     local centerDist = (myPos - root.Position).Magnitude
-                    -- 以模型體積（包圍盒最近表面）算距離；取不到包圍盒時退回中心距離
                     local boxDist = distanceToFastAttackBox(myPos, obj)
                     local dist = boxDist or centerDist
                     if dist <= attackRangeValue then
@@ -285,7 +279,6 @@ local function executeFastAttack()
         end)
     end
 
-    -- 每秒印一次目前範圍與最近目標，方便和人偶實測的最大距離對照
     local nowLog = os.clock()
     if nowLog - fastAttackLastLog >= 1 then
         fastAttackLastLog = nowLog
@@ -316,7 +309,7 @@ end)
 -- ===== 6. 主要功能 Tab 里的控件 =====
 TabMain:Divider()
 
--- ===== 6.1 快速攻擊 Tab 的控件（快速攻击开关、龍炮m1攻擊） =====
+-- ===== 6.1 快速攻擊 Tab 的控件 =====
 TabQuick:Divider()
 
 local fastAttackToggle = TabQuick:Toggle({
@@ -636,8 +629,6 @@ local function buildFlyPanel()
     local PANEL_W = 210
     local HEADER_H = 28
     local BODY_H = 62
-    -- 生成位置：對齊畫面左側「任務」標記的位置 (螢幕比例座標，面板中心對準該點)
-    -- 0.282 = 約畫面寬度 28.2% 處，0.38 = 約畫面高度 38% 處
     local SPAWN_SCALE_X = 0.282
     local SPAWN_SCALE_Y = 0.38
 
@@ -669,7 +660,6 @@ local function buildFlyPanel()
     stroke.Color = Color3.fromHex("#1f2a1f")
     stroke.Parent = frame
 
-    -- 顶部标题列
     local header = Instance.new("Frame")
     header.Name = "Header"
     header.Size = UDim2.new(1, 0, 0, HEADER_H)
@@ -681,7 +671,6 @@ local function buildFlyPanel()
     hCorner.CornerRadius = UDim.new(0, 6)
     hCorner.Parent = header
 
-    -- 可拖动的 TN fly 标题区
     local titleArea = Instance.new("TextButton")
     titleArea.Name = "TitleArea"
     titleArea.Size = UDim2.new(0, 115, 1, 0)
@@ -698,7 +687,6 @@ local function buildFlyPanel()
     titlePad.PaddingLeft = UDim.new(0, 10)
     titlePad.Parent = titleArea
 
-    -- 隱藏/顯示
     local hideBtn = Instance.new("TextButton")
     hideBtn.Name = "HideBtn"
     hideBtn.Size = UDim2.new(0, 45, 1, 0)
@@ -711,7 +699,6 @@ local function buildFlyPanel()
     hideBtn.AutoButtonColor = false
     hideBtn.Parent = header
 
-    -- 關閉
     local closeBtn = Instance.new("TextButton")
     closeBtn.Name = "CloseBtn"
     closeBtn.Size = UDim2.new(0, 45, 1, 0)
@@ -724,7 +711,6 @@ local function buildFlyPanel()
     closeBtn.AutoButtonColor = false
     closeBtn.Parent = header
 
-    -- 内容区
     local body = Instance.new("Frame")
     body.Name = "Body"
     body.Size = UDim2.new(1, 0, 0, BODY_H)
@@ -773,7 +759,6 @@ local function buildFlyPanel()
 
     local startBtn = makeBtn("開始", UDim2.new(0, 110, 0, 33), UDim2.new(0, 94, 0, 25), "#3f3f46")
 
-    -- 拖动标题区：按住移动超过 2px 立即拖动，无提示
     local pressing = false
     local dragging = false
     local startInputPos = nil
@@ -839,7 +824,6 @@ local function buildFlyPanel()
         end
     end)
 
-    -- 加速/减速：按住连续 ±1
     local holdConn = nil
     local function stopHold()
         if holdConn then
@@ -936,9 +920,9 @@ flyToggleBtn = TabMain:Toggle({
     end,
 })
 
--- ===== 6.6 速度限制解除（加速邏輯：持續把 WalkSpeed 設成輸入值） =====
+-- ===== 6.6 速度限制解除 =====
 
-local SPEED_LIMIT_INPUT_X = 112   -- 輸入框距離標題左側的像素 (6 個中文字約 102px + 間距)
+local SPEED_LIMIT_INPUT_X = 112
 local SPEED_LIMIT_INPUT_W = 96
 local SPEED_LIMIT_INPUT_H = 24
 local SPEED_LIMIT_MIN = 50
@@ -971,9 +955,6 @@ local function getSpeedHumanoid()
     return nil
 end
 
--- 遊戲自己的角色控制器會一直改 WalkSpeed，所以用兩層防護：
--- 1) RenderStepped 每幀寫一次 (在物理模擬前執行，比 Heartbeat 更早、贏過遊戲在 Heartbeat 之後的重設)
--- 2) 監聽 WalkSpeed 屬性變更，一被改掉就馬上寫回 (角色重生後自動重新監聽新 Humanoid)
 local function watchSpeedHumanoid(hum)
     if speedLimitWatchedHum == hum then return end
     if speedLimitPropConn then
@@ -1001,7 +982,6 @@ local function applySpeedLimit()
         hum.WalkSpeed = speedLimitValue
     end
 
-    -- 測試用除錯輸出：每秒印一次，看遊戲有沒有在我們寫入之間把 WalkSpeed 改回去
     local now = os.clock()
     if now - speedLimitLastLog >= 1 then
         speedLimitLastLog = now
@@ -1061,14 +1041,12 @@ local speedLimitToggle = TabMain:Toggle({
 
 local speedLimitBox = nil
 
--- 把輸入框掛在「速度限制解除」標題文字旁邊 (WindUI 的 Toggle 沒有內建行內輸入欄，所以自己接在標題標籤底下)
 local function attachSpeedLimitInput()
     local okAttach, err = pcall(function()
         local frameObj = type(speedLimitToggle) == "table" and speedLimitToggle.ToggleFrame or nil
         local ui = type(frameObj) == "table" and frameObj.UIElements or nil
         local titleLabel = ui and ui.Title
 
-        -- 備用：如果 UIElements.Title 抓不到，就在卡片裡用文字找標題
         if not titleLabel then
             local mainCard = ui and ui.Main
             if mainCard then
@@ -1110,7 +1088,6 @@ local function attachSpeedLimitInput()
         boxStroke.Color = Color3.fromHex("#1f2a1f")
         boxStroke.Parent = box
 
-        -- 只允許輸入數字，其他字元自動濾掉
         box:GetPropertyChangedSignal("Text"):Connect(function()
             local filtered = (string.gsub(box.Text, "[^%d]", ""))
             if filtered ~= box.Text then
@@ -1118,7 +1095,6 @@ local function attachSpeedLimitInput()
             end
         end)
 
-        -- 失去焦點時讀取數值：無效就還原成目前值，超出 50~500 就夾回範圍
         box.FocusLost:Connect(function()
             local v = tonumber(box.Text)
             if v then
@@ -1139,11 +1115,9 @@ end
 
 attachSpeedLimitInput()
 
--- ===== 6.7 解除跳躍高度限制（以 JumpPower 實作，持續維持在輸入值） =====
--- 作法和 6.6 速度限制解除相同，但跳躍多一個 UseJumpPower 模式：
--- 開啟時強制 UseJumpPower = true 並持續把 JumpPower 設成輸入值；關閉時還原原始三個屬性。
+-- ===== 6.7 解除跳躍高度限制 =====
 
-local JUMP_LIMIT_INPUT_X = 148   -- 標題「解除跳躍高度限制」有 8 個中文字，比速度標題長，往右移避免和文字重疊
+local JUMP_LIMIT_INPUT_X = 148
 local JUMP_LIMIT_INPUT_W = 96
 local JUMP_LIMIT_INPUT_H = 24
 local JUMP_LIMIT_MIN = 50
@@ -1186,7 +1160,6 @@ local function clearJumpWatchers()
     jumpLimitWatchedHum = nil
 end
 
--- 遊戲如果把 JumpPower 或 UseJumpPower 改回去，立刻同步修正
 local function watchJumpHumanoid(hum)
     if jumpLimitWatchedHum == hum then return end
     clearJumpWatchers()
@@ -1231,7 +1204,6 @@ local function applyJumpLimit()
         hum.JumpPower = jumpLimitValue
     end
 
-    -- 測試用除錯輸出：每秒印一次，看遊戲有沒有在我們寫入之間把 JumpPower 改回去
     local now = os.clock()
     if now - jumpLimitLastLog >= 1 then
         jumpLimitLastLog = now
@@ -1285,7 +1257,6 @@ local function startJumpLimit()
         jumpLimitSavedJumpPower = hum.JumpPower
         jumpLimitSavedJumpHeight = hum.JumpHeight
     else
-        -- 開啟時角色還沒載入，先記 Roblox 預設值，等角色重生後由 RenderStepped 自動套用
         jumpLimitSavedUseJumpPower = true
         jumpLimitSavedJumpPower = 50
         jumpLimitSavedJumpHeight = 7.2
@@ -1317,14 +1288,12 @@ local jumpLimitToggle = TabMain:Toggle({
 
 local jumpLimitBox = nil
 
--- 把輸入框掛在「解除跳躍高度限制」標題文字旁邊 (樣式和速度限制解除的輸入框相同)
 local function attachJumpLimitInput()
     local okAttach, err = pcall(function()
         local frameObj = type(jumpLimitToggle) == "table" and jumpLimitToggle.ToggleFrame or nil
         local ui = type(frameObj) == "table" and frameObj.UIElements or nil
         local titleLabel = ui and ui.Title
 
-        -- 備用：如果 UIElements.Title 抓不到，就在卡片裡用文字找標題
         if not titleLabel then
             local mainCard = ui and ui.Main
             if mainCard then
@@ -1366,7 +1335,6 @@ local function attachJumpLimitInput()
         boxStroke.Color = Color3.fromHex("#1f2a1f")
         boxStroke.Parent = box
 
-        -- 只允許輸入數字，其他字元自動濾掉
         box:GetPropertyChangedSignal("Text"):Connect(function()
             local filtered = (string.gsub(box.Text, "[^%d]", ""))
             if filtered ~= box.Text then
@@ -1374,7 +1342,6 @@ local function attachJumpLimitInput()
             end
         end)
 
-        -- 失去焦點時讀取數值：無效就還原成目前值，超出 50~500 就夾回範圍
         box.FocusLost:Connect(function()
             local v = tonumber(box.Text)
             if v then
@@ -1395,7 +1362,7 @@ end
 
 attachJumpLimitInput()
 
--- ===== 6.8 穿牆（把角色所有 BasePart 的 CanCollide 設為 false，關閉時還原） =====
+-- ===== 6.8 穿牆 =====
 
 local noclipEnabled = false
 local noclipConn = nil
@@ -1414,7 +1381,6 @@ local function getNoclipCharacter()
     return nil
 end
 
--- 還原開啟穿牆前每個部件的 CanCollide 狀態
 local function clearNoclipSaved()
     for part, saved in pairs(noclipSavedCollide) do
         if part and part.Parent then
@@ -1431,7 +1397,6 @@ local function applyNoclip()
     local char = getNoclipCharacter()
     if not char then return end
 
-    -- 角色重生或換角色時，舊角色已被移除，重新記錄新角色的原始碰撞狀態
     if noclipWatchedChar ~= char then
         noclipWatchedChar = char
         noclipSavedCollide = {}
@@ -1449,7 +1414,6 @@ local function applyNoclip()
         end
     end
 
-    -- 測試用除錯輸出：每秒印一次，看穿牆是否仍在維持
     local now = os.clock()
     if now - noclipLastLog >= 1 then
         noclipLastLog = now
@@ -1483,9 +1447,7 @@ local function startNoclip()
     print("[TN Hub][穿牆] 開始 -> 將角色碰撞關閉")
 end
 
--- 穿牆開關依需求移到「主要功能」最下方（6.11 之後）建立
-
--- ===== 6.9 自動v3（種族覺醒 V3：透過 Remotes/CommE 的 ActivateAbility 啟動） =====
+-- ===== 6.9 自動v3 =====
 
 local autoV3Enabled = false
 
@@ -1524,7 +1486,7 @@ TabMain:Toggle({
     end,
 })
 
--- ===== 6.10 自動v4（種族 V4：RaceEnergy >= 1 且尚未變身時，用 Awakening 工具的 RemoteFunction 變身） =====
+-- ===== 6.10 自動v4 =====
 
 local autoV4Enabled = false
 
@@ -1565,7 +1527,7 @@ TabMain:Toggle({
     end,
 })
 
--- ===== 6.11 自動開啟武裝色（角色沒有 HasBuso 時，透過 Remotes/CommF_ 的 Buso 開啟） =====
+-- ===== 6.11 自動開啟武裝色 =====
 
 local autoHakiEnabled = false
 
@@ -1606,7 +1568,6 @@ TabMain:Toggle({
     end,
 })
 
--- 穿牆開關（原在 6.8，依需求移到「主要功能」最下方）
 TabMain:Toggle({
     Title = "穿牆",
     Value = false,
@@ -1621,22 +1582,13 @@ TabMain:Toggle({
     end,
 })
 
--- ===== 6.12 開啟龍炮m1攻擊（自動瞄準最近敵方目標：攻擊範圍內有玩家時優先打玩家，否則打怪物） =====
--- 整段用 do ... end 包住，讓這區的變數與函式只在區塊內有效，避免主程式累積太多 local
+-- ===== 6.12 開啟龍炮m1攻擊 =====
 do
-
--- 原理（和參考腳本相同）：
--- 1) 從 ReplicatedStorage.Controllers.CombatController 的 Attack 函式裡，找到內含固定數值 727595 的射擊函式
--- 2) 該射擊函式持有遊戲自己的隨機數狀態（5 個 upvalue），每次射擊前先用相同公式推進一次狀態
--- 3) 把推進後的校驗碼送給 Remotes.Validator2，再透過 Net 的 RE/ShootGunEvent 送出「射擊位置 + 命中部件」
-
 local DRAGON_RANGE = 450
-
--- 爆發／過熱循環設定：一次快速打出多發把熱度條打滿進入過熱，過熱冷卻結束後再重複
-local DRAGON_BURST_SHOTS = 30        -- 每輪爆發最多幾發（若遊戲有提供「過熱」狀態，會提早停止）
-local DRAGON_BURST_INTERVAL = 0.03   -- 爆發時每發間隔（秒）：0.03 ≈ 每秒 33 發
-local DRAGON_BURST_MAX_FAILS = 3     -- 連續發送失敗幾發就提早結束這輪
-local DRAGON_OVERHEAT_WAIT = 1.0     -- 爆發後等待過熱冷卻的秒數（讀得到遊戲過熱狀態時以遊戲為準；調大=更保守，調小=更快）
+local DRAGON_BURST_SHOTS = 30
+local DRAGON_BURST_INTERVAL = 0.03
+local DRAGON_BURST_MAX_FAILS = 3
+local DRAGON_OVERHEAT_WAIT = 1.0
 
 local function isDragonTool(tool)
     if not tool or not tool:IsA("Tool") then return false end
@@ -1644,7 +1596,6 @@ local function isDragonTool(tool)
     return n == "dragonstorm" or string.find(n, "dragonstorm", 1, true) ~= nil
 end
 
--- 檢查整個裝備欄：身上（Character）＋背包（Backpack）是否至少有一把龍炮
 local function findDragonToolInInventory()
     local char = LocalPlayer.Character
     if char then
@@ -1688,7 +1639,6 @@ local dragonLastErr = nil
 local dragonWarnedErr = nil
 local dragonLastShotInfo = nil
 
--- 爆發／過熱狀態
 local dragonBurstActive = false
 local dragonBurstLeft = 0
 local dragonBurstFails = 0
@@ -1697,15 +1647,13 @@ local dragonCoolingUntil = 0
 local dragonCooldownStart = 0
 local dragonCooldownLog = 0
 local dragonNextShotAt = 0
-local dragonInventoryInvalid = false   -- 裝備欄（背包＋身上）完全沒有龍炮時為 true（失效模式）
+local dragonInventoryInvalid = false
 local dragonInventoryMissingSince = 0
-local DRAGON_INVENTORY_MISSING_GRACE = 1.0   -- 裝備欄偵測不到龍炮持續多久才進入失效模式（避免重生載入時誤判）
+local DRAGON_INVENTORY_MISSING_GRACE = 1.0
 local dragonToggle = nil
 
 local DRAGON_MARKER = 727595
 
--- 呼叫單一 upvalue 讀取函式並取出數值
--- 標準回傳是 (name, value)；若執行器只回傳 value 也一併相容
 local function callDragonGetter(getter, fn, index)
     local ok, name, value = pcall(getter, fn, index)
     if not ok then return nil end
@@ -1714,8 +1662,6 @@ local function callDragonGetter(getter, fn, index)
     return nil
 end
 
--- 讀取函式的 upvalue 清單：不同執行器可能提供 debug.getupvalues、全域 getupvalues 或 getupvalue
--- 回傳 list, count（count 是實際可讀到的 upvalue 數量，避免遇到 nil 就提早中斷）
 local function getDragonUpvalueList(fn)
     if type(debug) == "table" and type(debug.getupvalues) == "function" then
         local ok, list = pcall(debug.getupvalues, fn)
@@ -1749,7 +1695,6 @@ local function getDragonUpvalueList(fn)
     return list, n
 end
 
--- 讀取單一 upvalue：依序嘗試各種執行器可能提供的函式，讀到非 nil 才採用
 local function readDragonUpvalue(fn, index)
     if type(debug) == "table" and type(debug.getupvalue) == "function" then
         local v = callDragonGetter(debug.getupvalue, fn, index)
@@ -1774,8 +1719,6 @@ local function readDragonUpvalue(fn, index)
     return nil, nil
 end
 
--- 寫入單一 upvalue，並立刻讀回來確認真的寫進去了
--- 回傳 ok, 方法名稱或錯誤原因
 local function writeDragonUpvalue(fn, index, value)
     local lastErr = nil
     if type(debug) == "table" and type(debug.setupvalue) == "function" then
@@ -1802,8 +1745,6 @@ local function writeDragonUpvalue(fn, index, value)
     return false, lastErr
 end
 
--- 找出函式內數值等於 marker (727595) 的 upvalue 索引
--- 用「實際讀取用的函式」再確認一次索引，避免 getupvalues 的排列順序和 getupvalue 不一致
 local function findDragonMarkerIndex(fn)
     local ups, n = getDragonUpvalueList(fn)
     local fallback = nil
@@ -1823,7 +1764,6 @@ local function findDragonMarkerIndex(fn)
     return nil
 end
 
--- 印出目前射擊函式上 7 個關鍵 upvalue 的數值，方便確認索引與狀態是否正確
 local function printDragonShotState()
     if not dragonShootFunc or not dragonUpIdx then return end
     local idx = dragonUpIdx
@@ -1847,7 +1787,6 @@ local function printDragonShotState()
     )
 end
 
--- 收集 CombatController 模組裡所有可能是射擊起點的函式：Attack、模組匯出的函式、以及它們子表中的函式
 local function collectCombatFunctions(combat)
     local fns, seen = {}, {}
     local function add(fn)
@@ -1875,8 +1814,6 @@ local function collectCombatFunctions(combat)
     return fns
 end
 
--- 從起始函式往內層 upvalue 遞迴找「內含 marker 數值的函式」
--- 回傳：找到的函式, marker 所在的 upvalue 位置, 共掃描幾個函式, 函式內數值常數樣本
 local function scanFunctionsForMarker(startFns, marker, maxDepth)
     local visited = {}
     local numberSeen = {}
@@ -1959,7 +1896,6 @@ local function initDragonAttack()
         status.attack = type(attack) == "function"
         if type(attack) ~= "function" then return end
 
-        -- 1) 先照參考腳本：Attack 的直接函式 upvalue 裡，第一個自身 upvalue 含 727595 的函式
         local chosenFn, chosenIdx = nil, nil
         local directCount = 0
         local attackUps, attackN = getDragonUpvalueList(attack)
@@ -1988,7 +1924,6 @@ local function initDragonAttack()
             return
         end
 
-        -- 2) 備用：遞迴掃描模組內其他函式
         local fns = collectCombatFunctions(combat)
         local foundFn, foundIdx, checked, numbers = scanFunctionsForMarker(fns, DRAGON_MARKER, 3)
         status.checked = checked
@@ -2032,8 +1967,6 @@ local function initDragonAttack()
     return false
 end
 
--- 嘗試讀取龍炮的熱度／過熱狀態（不同遊戲版本可能用屬性、數值或 BoolValue 放在工具或角色上）
--- 讀不到時回傳 nil, nil，這時就改用固定的爆發發數與冷卻秒數
 local function readDragonHeat(tool, char)
     local heat, over = nil, nil
     local function inspect(inst)
@@ -2066,7 +1999,6 @@ local function readDragonHeat(tool, char)
     return heat, over
 end
 
--- 開啟開關時印一次環境檢查，方便判斷是哪一環節不成立
 local function logDragonDiagnostics()
     local char = LocalPlayer.Character
     local tool = char and char:FindFirstChildOfClass("Tool")
@@ -2098,8 +2030,6 @@ local function logDragonDiagnostics()
     end
 end
 
--- 送出一發龍炮 m1（位置 + 命中部件），並同步推進遊戲的隨機數狀態
--- 回傳：是否成功送出, 失敗原因, 本次資訊（token / 序號 / 使用的讀寫函式）
 local function fireDragonShot(pos, hitPart)
     if not dragonShootFunc or not dragonUpIdx then
         return false, "尚未找到射擊函式"
@@ -2173,7 +2103,6 @@ local function fireDragonShot(pos, hitPart)
     }
 end
 
--- 判斷是否為隊友／盟友（在主畫面的 Allies 名單內就不打）
 local function isDragonAllyPlayer(plr)
     local result = false
     pcall(function()
@@ -2190,7 +2119,6 @@ local function isDragonAllyPlayer(plr)
     return result
 end
 
--- 橡膠果實能力者（參考腳本會跳過，避免打不中又浪費子彈）
 local function isDragonRubberPlayer(plr)
     local result = false
     pcall(function()
@@ -2215,7 +2143,6 @@ local function isValidDragonPlayerTarget(plr)
     return true
 end
 
--- 先找玩家：範圍內最近的有效玩家目標
 local function findNearestPlayerTarget(myPos)
     local bestPart, bestDist = nil, DRAGON_RANGE
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -2254,7 +2181,6 @@ local function pickDragonLimb(model, fallback)
     return available[math.random(1, #available)]
 end
 
--- 沒有玩家目標時才找怪物：Enemies / SeaBeasts / Characters / SeaEvents（含子資料夾，最多往下 3 層）
 local function findNearestMobTarget(myPos)
     local bestPart, bestDist = nil, DRAGON_RANGE
 
@@ -2303,7 +2229,6 @@ local function findNearestMobTarget(myPos)
     return bestPart
 end
 
--- 右下角提示：必須裝備龍炮才能使用這個功能
 local function notifyDragonToolRequired()
     pcall(function()
         WindUI:Notify({
@@ -2315,7 +2240,6 @@ local function notifyDragonToolRequired()
     end)
 end
 
--- 讓功能失效／拒絕開啟：停止攻擊、自動把開關關掉、並跳出右下角提示
 local function rejectDragonToggleByTool(toolName, reasonText)
     dragonAttackEnabled = false
     dragonBurstActive = false
@@ -2341,7 +2265,6 @@ local function runDragonAttack()
     if not char then return end
     local tool = char:FindFirstChildOfClass("Tool")
     if not isDragonTool(tool) then
-        -- 裝備欄有龍炮時，空手或拿其他武器都直接略過：不攻擊、不關開關、不跳通知
         return
     end
     local myRoot = char:FindFirstChild("HumanoidRootPart")
@@ -2364,7 +2287,6 @@ local function runDragonAttack()
 
     local now = os.clock()
 
-    -- 1) 過熱冷卻中：等冷卻時間到，若讀得到遊戲的過熱狀態則以遊戲解除為準（最多多等 3 秒避免卡住）
     if dragonCoolingUntil > 0 then
         local _, over = readDragonHeat(tool, char)
         local cooled = false
@@ -2389,10 +2311,8 @@ local function runDragonAttack()
         dragonBurstActive = false
     end
 
-    -- 2) 爆發期間控制每發間隔
     if now < dragonNextShotAt then return end
 
-    -- 3) 攻擊範圍內有有效玩家就打最近的玩家；沒有玩家才打最近的怪物
     local targetPart = findNearestPlayerTarget(myRoot.Position)
     local targetType = "玩家"
     if not targetPart then
@@ -2408,7 +2328,6 @@ local function runDragonAttack()
         return
     end
 
-    -- 4) 開始新一輪爆發
     if not dragonBurstActive then
         dragonBurstActive = true
         dragonBurstLeft = DRAGON_BURST_SHOTS
@@ -2416,7 +2335,6 @@ local function runDragonAttack()
         dragonBurstCount = dragonBurstCount + 1
     end
 
-    -- 5) 射一發
     local targetDist = (targetPart.Position - myRoot.Position).Magnitude
     local okShot, shotErr, shotInfo = fireDragonShot(targetPart.Position, targetPart)
     now = os.clock()
@@ -2441,7 +2359,6 @@ local function runDragonAttack()
 
     local heat, over = readDragonHeat(tool, char)
 
-    -- 6) 判斷這輪爆發是否結束：偵測到過熱、連續失敗、或設定的發數用完
     dragonBurstLeft = dragonBurstLeft - 1
     local endBurst = false
     local endReason = ""
@@ -2458,7 +2375,6 @@ local function runDragonAttack()
 
     if endBurst then
         if endReason == "本輪發數用完" and over == false then
-            -- 讀得到遊戲過熱狀態且目前還沒過熱：直接接下一輪，不進冷卻
             dragonBurstActive = true
             dragonBurstLeft = DRAGON_BURST_SHOTS
             dragonBurstFails = 0
@@ -2480,7 +2396,6 @@ local function runDragonAttack()
         dragonNextShotAt = os.clock() + DRAGON_BURST_INTERVAL
     end
 
-    -- 7) 每秒狀態 log
     if now - dragonLastLog >= 1 then
         dragonLastLog = now
         print(
@@ -2512,9 +2427,6 @@ task.spawn(function()
     end
 end)
 
--- 持續監控整個裝備欄（背包＋身上）是否有龍炮：
--- 沒有龍炮 → 失效模式（開關未開啟時只記錄，不跳通知）
--- 開關已開啟才發現裝備欄沒有龍炮 → 自動關閉開關、失效模式並跳出提示
 task.spawn(function()
     while true do
         if _G.TNHub_Session ~= SESSION_ID then break end
@@ -2552,8 +2464,6 @@ dragonToggle = TabQuick:Toggle({
     Flag = "dragon_m1",
     Callback = function(state)
         if state then
-            -- 只檢查裝備欄有沒有龍炮；有龍炮的話空手或拿其他武器都可以開啟（實際攻擊時才看手上是不是龍炮）
-            -- 裝備欄沒有龍炮：直接失效並把開關關回去並提示
             local invTool = findDragonToolInInventory()
             if not invTool then
                 dragonInventoryInvalid = true
@@ -2591,11 +2501,140 @@ dragonToggle = TabQuick:Toggle({
 
 end
 
--- ===== 6.13 ESP 总开关（顯示其他玩家的 ID／距離／等級／果實／PvP／安全區／血量條） =====
--- 每个玩家建立一个 BillboardGui，挂在角色 Head 上方，由上往下依序显示：
--- 1) 玩家 ID（紅） 2) 與自身距離（黃，單位 m） 3) 玩家等級（白） 4) 目前裝備果實（紅）
--- 5) PvP 模式：已開啟（紅）「以開啟pvp模式」／未開啟（綠）「未開啟pvp」
--- 6) 是否在安全區：在安全區（綠）／未在安全區（紅） 7) 血量條（綠）
+-- ===== 6.13 PvP / ESP 共用輔助（提升到區塊外，讓自瞄可讀取） =====
+local espNormalizeBool
+local espPvpPriority
+local isEspPvpEnabled
+
+do
+local espPvpDiagDone = {}
+
+espNormalizeBool = function(v)
+    if type(v) == "boolean" then return v end
+    if type(v) == "number" then return v ~= 0 end
+    if type(v) == "string" then
+        local l = string.lower(v)
+        if l == "true" or l == "1" or l == "on" or l == "yes" or l == "enabled" then return true end
+        if l == "false" or l == "0" or l == "off" or l == "no" or l == "disabled" then return false end
+    end
+    return nil
+end
+
+espPvpPriority = function(name)
+    local low = string.lower(tostring(name))
+    if string.find(low, "pvp", 1, true) == nil then return 0 end
+    for _, bad in ipairs({
+        "cooldown", "timer", "time", "until", "last", "count",
+        "kills", "level", "range", "delay", "tick",
+    }) do
+        if string.find(low, bad, 1, true) ~= nil then return 0 end
+    end
+    if low == "pvpdisabled" or low == "pvp_disabled" or low == "disablepvp" or low == "disable_pvp" then
+        return 100
+    end
+    if low == "pvpenabled" or low == "pvp_enabled" or low == "enablepvp" or low == "enable_pvp" then
+        return 96
+    end
+    if low == "pvp" or low == "inpvp" or low == "in_pvp" or low == "ispvp" or low == "is_pvp"
+       or low == "pvpstate" or low == "pvp_state" then
+        return 90
+    end
+    if string.find(low, "disable", 1, true) ~= nil then return 80 end
+    return 50
+end
+
+isEspPvpEnabled = function(plr, char)
+    local best = nil
+
+    local function consider(name, raw, locationRank, source)
+        local priority = espPvpPriority(name)
+        if priority <= 0 then return end
+        local b = espNormalizeBool(raw)
+        if b == nil then return end
+        local low = string.lower(tostring(name))
+        local enabled = b
+        if string.find(low, "disable", 1, true) ~= nil then
+            enabled = not b
+        end
+        local score = priority * 100 + locationRank
+        if best == nil or score > best.score then
+            best = {
+                score = score,
+                enabled = enabled,
+                name = tostring(name),
+                raw = raw,
+                source = source,
+            }
+        end
+    end
+
+    local function inspect(inst, depth, sourceName, locationRank)
+        if not inst or depth > 3 then return end
+        local ok, attrs = pcall(function() return inst:GetAttributes() end)
+        if ok and type(attrs) == "table" then
+            for name, val in pairs(attrs) do
+                consider(name, val, locationRank, sourceName .. "屬性")
+            end
+        end
+        local okC, children = pcall(function() return inst:GetChildren() end)
+        if not okC or not children then return end
+        for _, d in ipairs(children) do
+            if d:IsA("ValueBase") then
+                consider(d.Name, d.Value, locationRank - 5, sourceName .. "." .. d.Name)
+            elseif d:IsA("Folder") or d:IsA("Configuration") or d:IsA("Model") then
+                inspect(d, depth + 1, sourceName .. "." .. d.Name, locationRank - 5)
+            end
+        end
+    end
+
+    pcall(function()
+        inspect(plr, 0, "玩家", 50)
+        if char then
+            inspect(char, 0, "角色", 40)
+        end
+    end)
+
+    if best ~= nil then
+        if not espPvpDiagDone[plr] then
+            espPvpDiagDone[plr] = true
+            print(
+                "[TN Hub][ESP][PvP] 玩家:", plr.Name,
+                "採用:", best.source .. "." .. best.name,
+                "原始值:", tostring(best.raw),
+                "判定:", best.enabled and "開啟" or "未開啟"
+            )
+        end
+        return best.enabled == true
+    end
+
+    if not espPvpDiagDone[plr] then
+        espPvpDiagDone[plr] = true
+        local plrAttrs, charAttrs = {}, {}
+        pcall(function()
+            for k, v in pairs(plr:GetAttributes()) do
+                table.insert(plrAttrs, tostring(k) .. "=" .. tostring(v))
+            end
+        end)
+        pcall(function()
+            if char then
+                for k, v in pairs(char:GetAttributes()) do
+                    table.insert(charAttrs, tostring(k) .. "=" .. tostring(v))
+                end
+            end
+        end)
+        warn(
+            "[TN Hub][ESP][PvP診斷] 找不到可判讀的 PvP 欄位，暫以開啟處理",
+            "玩家:", plr.Name,
+            "玩家屬性:", #plrAttrs > 0 and table.concat(plrAttrs, ", ") or "無",
+            "角色屬性:", #charAttrs > 0 and table.concat(charAttrs, ", ") or "無"
+        )
+    end
+
+    return true
+end
+end
+
+-- ===== 6.13 ESP 总开关 =====
 do
 
 local ESP_UPDATE_INTERVAL = 0.1
@@ -2763,143 +2802,6 @@ local function getEspFruit(plr)
     return nil
 end
 
--- 診斷用：每位玩家只印一次 PvP 判定來源與屬性清單到主控台
-local espPvpDiagDone = {}
-
--- 將屬性值轉成布林：支援 boolean、數字（0=false、其他=true）與常見字串
-local function espNormalizeBool(v)
-    if type(v) == "boolean" then return v end
-    if type(v) == "number" then return v ~= 0 end
-    if type(v) == "string" then
-        local l = string.lower(v)
-        if l == "true" or l == "1" or l == "on" or l == "yes" or l == "enabled" then return true end
-        if l == "false" or l == "0" or l == "off" or l == "no" or l == "disabled" then return false end
-    end
-    return nil
-end
-
--- 依名稱給 PvP 欄位優先度：PvpDisabled 最優先，其次 PvpEnabled、Pvp，再來其他含 pvp 的欄位
-local function espPvpPriority(name)
-    local low = string.lower(tostring(name))
-    if string.find(low, "pvp", 1, true) == nil then return 0 end
-    for _, bad in ipairs({
-        "cooldown", "timer", "time", "until", "last", "count",
-        "kills", "level", "range", "delay", "tick",
-    }) do
-        if string.find(low, bad, 1, true) ~= nil then return 0 end
-    end
-    if low == "pvpdisabled" or low == "pvp_disabled" or low == "disablepvp" or low == "disable_pvp" then
-        return 100
-    end
-    if low == "pvpenabled" or low == "pvp_enabled" or low == "enablepvp" or low == "enable_pvp" then
-        return 96
-    end
-    if low == "pvp" or low == "inpvp" or low == "in_pvp" or low == "ispvp" or low == "is_pvp"
-       or low == "pvpstate" or low == "pvp_state" then
-        return 90
-    end
-    if string.find(low, "disable", 1, true) ~= nil then return 80 end
-    return 50
-end
-
--- 判斷玩家是否開啟 PvP 模式：
--- 同時掃描玩家與角色的屬性、ValueBase（最多往下 3 層），全部收集後依優先度挑選，
--- 不再因為先掃到其他含 pvp 的欄位就停止；名稱含 disable（例如 PvpDisabled）則反相解讀。
-local function isEspPvpEnabled(plr, char)
-    local best = nil
-
-    local function consider(name, raw, locationRank, source)
-        local priority = espPvpPriority(name)
-        if priority <= 0 then return end
-        local b = espNormalizeBool(raw)
-        if b == nil then return end
-        local low = string.lower(tostring(name))
-        local enabled = b
-        if string.find(low, "disable", 1, true) ~= nil then
-            enabled = not b
-        end
-        local score = priority * 100 + locationRank
-        if best == nil or score > best.score then
-            best = {
-                score = score,
-                enabled = enabled,
-                name = tostring(name),
-                raw = raw,
-                source = source,
-            }
-        end
-    end
-
-    local function inspect(inst, depth, sourceName, locationRank)
-        if not inst or depth > 3 then return end
-        local ok, attrs = pcall(function() return inst:GetAttributes() end)
-        if ok and type(attrs) == "table" then
-            for name, val in pairs(attrs) do
-                consider(name, val, locationRank, sourceName .. "屬性")
-            end
-        end
-        local okC, children = pcall(function() return inst:GetChildren() end)
-        if not okC or not children then return end
-        for _, d in ipairs(children) do
-            if d:IsA("ValueBase") then
-                consider(d.Name, d.Value, locationRank - 5, sourceName .. "." .. d.Name)
-            elseif d:IsA("Folder") or d:IsA("Configuration") or d:IsA("Model") then
-                inspect(d, depth + 1, sourceName .. "." .. d.Name, locationRank - 5)
-            end
-        end
-    end
-
-    pcall(function()
-        -- 玩家屬性優先於角色屬性（PvpDisabled 通常在 Player 上）
-        inspect(plr, 0, "玩家", 50)
-        if char then
-            inspect(char, 0, "角色", 40)
-        end
-    end)
-
-    if best ~= nil then
-        if not espPvpDiagDone[plr] then
-            espPvpDiagDone[plr] = true
-            print(
-                "[TN Hub][ESP][PvP] 玩家:", plr.Name,
-                "採用:", best.source .. "." .. best.name,
-                "原始值:", tostring(best.raw),
-                "判定:", best.enabled and "開啟" or "未開啟"
-            )
-        end
-        return best.enabled == true
-    end
-
-    -- 找不到任何 PvP 欄位時，每位玩家印一次玩家與角色屬性清單，方便對齊實際欄位
-    if not espPvpDiagDone[plr] then
-        espPvpDiagDone[plr] = true
-        local plrAttrs, charAttrs = {}, {}
-        pcall(function()
-            for k, v in pairs(plr:GetAttributes()) do
-                table.insert(plrAttrs, tostring(k) .. "=" .. tostring(v))
-            end
-        end)
-        pcall(function()
-            if char then
-                for k, v in pairs(char:GetAttributes()) do
-                    table.insert(charAttrs, tostring(k) .. "=" .. tostring(v))
-                end
-            end
-        end)
-        warn(
-            "[TN Hub][ESP][PvP診斷] 找不到可判讀的 PvP 欄位，暫以開啟處理",
-            "玩家:", plr.Name,
-            "玩家屬性:", #plrAttrs > 0 and table.concat(plrAttrs, ", ") or "無",
-            "角色屬性:", #charAttrs > 0 and table.concat(charAttrs, ", ") or "無"
-        )
-    end
-
-    -- Blox Fruits 的其他腳本以「沒有 PvpDisabled 或 PvpDisabled=false」代表可 PvP；
-    -- 完全沒有欄位時沿用這個慣例，視為已開啟。
-    return true
-end
-
--- 遞迴檢查屬性／ValueBase 是否標示在安全區（InSafeZone、SafeZone 等，支援各種值型態）
 local function espAttrSaysSafe(inst, depth)
     if not inst or depth > 3 then return false end
     local ok, attrs = pcall(function() return inst:GetAttributes() end)
@@ -2928,8 +2830,6 @@ local function espAttrSaysSafe(inst, depth)
     return false
 end
 
--- Blox Fruits 的安全區實際位置：workspace._WorldOrigin.SafeZones 內的 BasePart
--- 這是遊戲世界資料，對手在安全區時屬性不一定會同步到其他玩家，所以另外用位置判斷。
 local espSafeZonePartsCache = {}
 local espSafeZoneCacheAt = 0
 
@@ -2959,9 +2859,6 @@ local function getEspSafeZoneParts()
     return espSafeZonePartsCache
 end
 
--- 判斷玩家是否在安全區：
--- 1) 玩家／角色屬性與 BoolValue（InSafeZone 等）
--- 2) 位置：在 _WorldOrigin.SafeZones 標記點 400 距離內，或位於該 BasePart 的範圍盒內
 local function isEspInSafeZone(plr, char)
     if espAttrSaysSafe(plr, 0) or espAttrSaysSafe(char, 0) then
         return true
@@ -3048,7 +2945,6 @@ local function refreshEsp()
         end
     end
 
-    -- 玩家離開或角色已不在遊戲中：移除對應的 BillboardGui
     for plr, entry in pairs(espEntries) do
         if plr == LocalPlayer or plr.Parent == nil then
             destroyEspEntry(plr, entry)
@@ -3093,26 +2989,17 @@ TabVisual:Toggle({
 end
 
 -- ===== 6.13.1 M1和R自瞄與 FOV 圓圈／鎖定紅線（FOV 分頁） =====
--- 原理：
--- 1) 目標選擇：只選玩家（不選怪物）；排除自己、同隊伍／同陣營（Team 相同、Marines 同陣營、Allies 名單）、
---    以及沒有開啟 PvP 模式的玩家（沿用 ESP 的 isEspPvpEnabled 判斷）。
---    在 FOV 圓圈半徑（1500px）內，選世界距離最近的玩家當唯一鎖定目標；
---    M1 自瞄、R（Soru）自瞄與鎖定紅線全部共用這個 aimTarget，確保三者瞄準同一個人。
--- 2) M1：手持戰鬥工具時，把遊戲讀到的滑鼠命中點（PlayerMouse／ReplicatedStorage.Mouse／Tool.MousePos）
---    和工具送出的 M1 Remote 參數改成 aimTarget，不移動玩家自己的滑鼠游標（silent aim）。
--- 3) R 閃步（Soru）：按 R 時把 Soru 讀到的滑鼠 Hit 換成 aimTarget；
---    PC 用 PlayerMouse hook，並在執行器支援 filtergc 時直接接手 Soru 腳本裡的滑鼠 upvalue。
--- 4) Z／X／C／V／F 技能鍵與 CommE／CommF_ 技能指令期間會暫停自瞄，避免影響之後的「技能自瞄」。
--- 5) 龍炮自動射擊（6.12）由腳本自己的執行緒發送 Remote，__namecall hook 會用 checkcaller() 跳過自己人，
---    所以自動射擊仍使用龍炮本身的自瞄；只有玩家手動 M1 才會套用這裡的自瞄。
--- 6) 顯示FOV範圍圓圈（紅色圓、半徑 1500px）與顯示鎖定紅線（從畫面準心／滑鼠原點連到 aimTarget）都由這裡每幀更新。
+-- 1) 僅瞄準玩家，排除自己、同隊伍/同陣營(Marines)、Allies 名單、未開啟 PvP 玩家
+-- 2) FOV 半徑 1500px，選世界距離最近的玩家
+-- 3) M1 與 R 自瞄、鎖定紅線共用同一個 aimTarget
+-- 4) 紅色 FOV 圓圈綁定「顯示FOV範圍圓圈」，紅色鎖定紅線綁定「顯示鎖定紅線」
 do
-    local AIM_FOV_RADIUS = 1500           -- FOV 自瞄範圍圓圈半徑（螢幕像素）；圓圈、目標篩選與 R 共用
-    local AIM_MAX_DISTANCE = 5000         -- 最遠世界距離（避免選到地圖另一端的玩家）
-    local AIM_TARGET_REFRESH = 0.05       -- 目標重新掃描間隔（秒）
-    local AIM_SKILL_GRACE = 0.70          -- 技能鍵放開後暫停自瞄的秒數（給按住集氣技能用）
-    local AIM_R_GRACE = 0.35              -- R 放開後仍套用 R 自瞄的秒數（Soru 在放開時觸發）
-    local AIM_SORU_RETRY_INTERVAL = 1.5   -- 找不到 Soru 腳本函式時的重試間隔
+    local AIM_FOV_RADIUS = 1500
+    local AIM_MAX_DISTANCE = 5000
+    local AIM_TARGET_REFRESH = 0.05
+    local AIM_SKILL_GRACE = 0.70
+    local AIM_R_GRACE = 0.35
+    local AIM_SORU_RETRY_INTERVAL = 1.5
     local AIM_OVERLAY_COLOR = Color3.fromRGB(255, 40, 40)
 
     local aimTarget = nil
@@ -3122,6 +3009,16 @@ do
 
     local aimPlayerMouse = nil
     pcall(function() aimPlayerMouse = LocalPlayer:GetMouse() end)
+
+    local GuiService = game:GetService("GuiService")
+    local function aimGetGuiInset()
+        local ok, topLeft = pcall(function()
+            local a, b = GuiService:GetGuiInset()
+            return a or b or Vector2.zero
+        end)
+        if ok and topLeft then return topLeft end
+        return Vector2.zero
+    end
 
     local function aimIsSessionActive()
         return _G.TNHub_Session == SESSION_ID
@@ -3168,10 +3065,18 @@ do
             local vp = cam.ViewportSize
             return Vector2.new(vp.X * 0.5, vp.Y * 0.5)
         end
-        return UIS:GetMouseLocation()
+        local loc = UIS:GetMouseLocation()
+        local inset = aimGetGuiInset()
+        return Vector2.new(loc.X - inset.X, loc.Y - inset.Y)
     end
 
-    -- 隊伍／聯盟名單檢查：不把隊友與自己在 Allies 名單中的玩家當目標
+    -- FOV 圓圈與目標篩選的中心固定在畫面正中央（不跟隨滑鼠）
+    local function aimGetFovCenter(cam)
+        if not cam then return Vector2.zero end
+        local vp = cam.ViewportSize
+        return Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    end
+
     local function aimIsAllyListed(plr)
         local result = false
         pcall(function()
@@ -3188,18 +3093,45 @@ do
         return result
     end
 
+    local function aimGetPlayerFaction(plr)
+        local team = plr.Team
+        if team and team.Name then
+            return team.Name
+        end
+        local attr = plr:GetAttribute("Team") or plr:GetAttribute("Faction")
+        if type(attr) == "string" then
+            return attr
+        end
+        return nil
+    end
+
     local function aimIsValidPlayer(plr, char)
         if plr == LocalPlayer then return false end
         if not aimIsModelAlive(char) then return false end
-        -- 只瞄有開啟 PvP 模式的玩家（未開啟 PvP 的目標直接跳過，換下一個敵人）
-        if not isEspPvpEnabled(plr, char) then return false end
-        -- 同陣營／同隊伍玩家不瞄準（一般 Team 相同，或雙方都是 Marines，或列在 Allies 名單）
-        local myTeam, theirTeam = LocalPlayer.Team, plr.Team
-        if myTeam and theirTeam and myTeam == theirTeam then return false end
-        if myTeam and theirTeam and myTeam.Name == "Marines" and theirTeam.Name == "Marines" then
+
+        -- 沒開啟 PvP 模式的玩家直接跳過
+        if type(isEspPvpEnabled) == "function" then
+            if not isEspPvpEnabled(plr, char) then return false end
+        else
+            if plr:GetAttribute("PvpDisabled") == true then return false end
+        end
+
+        -- 同隊伍或同陣營玩家不瞄準
+        if LocalPlayer.Team and plr.Team and LocalPlayer.Team == plr.Team then
+            return false
+        end
+        local myFaction = aimGetPlayerFaction(LocalPlayer)
+        local theirFaction = aimGetPlayerFaction(plr)
+        if myFaction and theirFaction and string.lower(myFaction) == string.lower(theirFaction) then
+            return false
+        end
+        if myFaction and theirFaction
+           and string.lower(myFaction) == "marines"
+           and string.lower(theirFaction) == "marines" then
             return false
         end
         if aimIsAllyListed(plr) then return false end
+
         return true
     end
 
@@ -3227,10 +3159,9 @@ do
         end
 
         local myPos = myRoot.Position
-        local origin2D = aimGetOrigin2D(cam)
+        local origin2D = aimGetFovCenter(cam)
         local best, bestWorldDist = nil, math.huge
 
-        -- 只掃描玩家；必須在 FOV 圓圈（半徑 1500px）內，取世界距離最近的有效玩家
         for _, plr in ipairs(Players:GetPlayers()) do
             local pChar = plr.Character
             if aimIsValidPlayer(plr, pChar) then
@@ -3242,11 +3173,18 @@ do
                         if sp.Z > 0.35 then
                             local sd = (Vector2.new(sp.X, sp.Y) - origin2D).Magnitude
                             if sd <= AIM_FOV_RADIUS then
+                                -- 每次掃描都重新挑「目前世界距離最近」的有效敵人，
+                                -- 敵人死掉、離開 FOV 或其他人變更近時會自動換目標
                                 bestWorldDist = worldDist
                                 best = {
-                                    kind = "玩家", name = plr.Name, player = plr, model = pChar,
-                                    part = part, pos = part.Position,
-                                    screenDist = sd, worldDist = worldDist,
+                                    kind = "玩家",
+                                    name = plr.Name,
+                                    player = plr,
+                                    model = pChar,
+                                    part = part,
+                                    pos = part.Position,
+                                    screenDist = sd,
+                                    worldDist = worldDist,
                                 }
                             end
                         end
@@ -3258,7 +3196,6 @@ do
         aimTarget = best
     end
 
-    -- 技能鍵／R 鍵狀態：R 放開後仍保留一小段時間；技能鍵則暫停自瞄
     local aimRKeyDown = false
     local aimRKeyGraceUntil = 0
     local aimSkillKeyDown = false
@@ -3315,19 +3252,16 @@ do
         end
     end)
 
-    -- 目前應該套用的自瞄目標與模式：
-    -- 回傳 target, mode（"R" 或 "M1"）, tool
     local function aimGetActiveOverride()
         if not aimIsSessionActive() or not aimM1REnabled then return nil end
         if aimIsTyping() then return nil end
         if aimSkillWindowActive() then return nil end
 
-        -- M1 與 R 共用同一個 aimTarget，確保自瞄與鎖定紅線指向同一位玩家
         if aimRWindowActive() then
             if aimTarget and aimTarget.part and aimTarget.part.Parent then
                 return aimTarget, "R", nil
             end
-            return nil -- FOV 內沒有有效玩家就維持原本滑鼠方向
+            return nil
         end
 
         local tool = aimGetCombatTool()
@@ -3344,7 +3278,6 @@ do
         soruProxy = false,
     }
 
-    -- 安裝 game 的 metatable hook（優先使用執行器的 hookmetamethod，失敗才退回 getrawmetatable）
     local function aimInstallGameMetaHook(metaName, handler)
         local holder = { old = nil }
         local function hookInner(...)
@@ -3377,18 +3310,23 @@ do
         return okRaw and type(holder.old) == "function"
     end
 
-    -- M1 Remote 參數改寫（只改遊戲自己發出的 M1；腳本自己發的會由 checkcaller() 跳過）
+    -- 只改寫真正的 M1 攻擊 Remote。
+    -- 注意：Blox Fruits 工具有一個叫「RemoteEvent」的子物件是用來放技能（Z/X/C/V/F），
+    -- 不能列入這裡，否則技能方向會被改寫、甚至技能放不出來。
     local AIM_TOOL_REMOTE_NAMES = {
         LeftClickRemote = true,
         RemoteFunctionShoot = true,
         ShootFunction = true,
+    }
+    local AIM_SKILL_REMOTE_BLOCKLIST = {
         RemoteEvent = true,
         RemoteFunction = true,
-        ShootEvent = true,
         FireEvent = true,
+        ShootEvent = true,
     }
 
     local function aimCouldBeM1RemoteName(name)
+        if AIM_SKILL_REMOTE_BLOCKLIST[name] then return false end
         if AIM_TOOL_REMOTE_NAMES[name] then return true end
         if name == "RE/ShootGunEvent" then return true end
         if string.sub(name, 1, 8) == "RE/Shoot" or string.sub(name, 1, 8) == "RF/Shoot" then
@@ -3399,6 +3337,7 @@ do
 
     local function aimIsM1Remote(selfObj, tool)
         local name = selfObj.Name
+        if AIM_SKILL_REMOTE_BLOCKLIST[name] then return false end
         if name == "LeftClickRemote" or name == "RemoteFunctionShoot" or name == "ShootFunction"
            or name == "RE/ShootGunEvent" or string.sub(name, 1, 8) == "RE/Shoot"
            or string.sub(name, 1, 8) == "RF/Shoot" then
@@ -3417,7 +3356,6 @@ do
             if d.Magnitude > 0.01 then return d.Unit end
             return v
         end
-        -- 太靠近自身（槍口、施法起點）的向量保留，避免把出生點改成目標位置
         if (v - originPos).Magnitude <= 12 then return v end
         return target.pos
     end
@@ -3470,9 +3408,17 @@ do
         return ok and changed == true
     end
 
-    local AIM_SKILL_COMMANDS = { z = true, x = true, c = true, v = true, f = true }
+    -- 技能指令／技能鍵（CommE／CommF_ 或工具 RemoteEvent 第一個參數是這些字串時一律不改寫）
+    local AIM_SKILL_COMMANDS = {
+        z = true, x = true, c = true, v = true, f = true,
+        e = true, r = true, y = true, g = true, t = true,
+    }
 
-    -- 1) PlayerMouse 的 Hit／Target 讀取改寫（影響遊戲手動 M1、R Soru 等讀 PlayerMouse 的程式）
+    local function aimIsSkillCommandArg(value)
+        if type(value) ~= "string" then return false end
+        return AIM_SKILL_COMMANDS[string.lower(value)] == true
+    end
+
     aimHookStatus.index = aimInstallGameMetaHook("__index", function(old, selfObj, key)
         if selfObj == aimPlayerMouse and not aimSoruOriginalRead and (key == "Hit" or key == "Target") then
             if not (type(checkcaller) == "function" and checkcaller()) then
@@ -3486,7 +3432,6 @@ do
         return old(selfObj, key)
     end)
 
-    -- 2) __namecall：改寫遊戲手動 M1 的攻擊 Remote 參數，並偵測技能指令以暫停自瞄
     if type(checkcaller) == "function" then
         aimHookStatus.namecall = aimInstallGameMetaHook("__namecall", function(old, selfObj, ...)
             if checkcaller() then
@@ -3500,18 +3445,22 @@ do
             local okM, m = pcall(getnamecallmethod)
             if okM and type(m) == "string" then method = string.lower(m) end
             if method == "fireserver" or method == "invokeserver" or method == "fireasync" then
-                local selfName = selfObj.Name
+                local selfName = tostring(selfObj.Name)
+                local firstArg = select(1, ...)
                 if selfName == "CommE" or selfName == "CommF_" then
-                    local first = select(1, ...)
-                    if type(first) == "string" and AIM_SKILL_COMMANDS[string.lower(first)] then
+                    if aimIsSkillCommandArg(firstArg) then
                         aimSkillKeyGraceUntil = math.max(aimSkillKeyGraceUntil, os.clock() + AIM_SKILL_GRACE)
                     end
                 elseif aimCouldBeM1RemoteName(selfName) then
-                    local target, mode, tool = aimGetActiveOverride()
-                    if target and mode == "M1" and tool and aimIsM1Remote(selfObj, tool) then
-                        local args = table.pack(...)
-                        if aimRewriteM1RemoteArgs(selfObj, target, args) then
-                            return old(selfObj, table.unpack(args, 1, args.n))
+                    -- 第一個參數是 Z/X/C/V/F/E/R/Y/G/T 等技能鍵字串時，一定是技能呼叫，
+                    -- 不要改寫參數，直接原樣送出（避免技能放不出來）
+                    if not aimIsSkillCommandArg(firstArg) then
+                        local target, mode, tool = aimGetActiveOverride()
+                        if target and mode == "M1" and tool and aimIsM1Remote(selfObj, tool) then
+                            local args = table.pack(...)
+                            if aimRewriteM1RemoteArgs(selfObj, target, args) then
+                                return old(selfObj, table.unpack(args, 1, args.n))
+                            end
                         end
                     end
                 end
@@ -3520,7 +3469,6 @@ do
         end)
     end
 
-    -- 3) 遊戲自訂 ReplicatedStorage.Mouse 模組的 Hit／Target／Origin／UnitRay 攔截
     local aimRsMouseTbl = nil
     local aimRsMouseDirectFallback = false
 
@@ -3585,7 +3533,6 @@ do
     end
     aimInstallRsMouseHook()
 
-    -- 4) Soru 腳本滑鼠 upvalue 接手（PC R 與手機 Soru 按鈕都吃這個；需要 filtergc）
     local aimSoruProxy = nil
     local aimSoruFunction = nil
     local aimSoruLastTry = 0
@@ -3731,7 +3678,6 @@ do
         return false
     end
 
-    -- 5) Tool.MousePos 同步（給需要讀 Tool.MousePos 的武器／技能用；只在自瞄生效時覆寫，失效後還原成實際滑鼠射線）
     local aimLastMousePosTool = nil
 
     local function aimRestoreToolMousePos(tool)
@@ -3765,9 +3711,6 @@ do
         end
     end
 
-    -- 6) FOV 圓圈與鎖定紅線（2D 覆蓋層，掛在 PlayerGui 的 TN_Hub_AimFOV ScreenGui）
-    --    顯示FOV範圍圓圈：紅色空心圓，半徑固定 AIM_FOV_RADIUS（1500px），圓心跟隨自瞄原點（準心／滑鼠）
-    --    顯示鎖定紅線：從自瞄原點連到目前鎖定的 aimTarget（與 M1／R 自瞄同一個目標）
     local aimOverlayGui = nil
     local aimFovCircle = nil
     local aimRedLine = nil
@@ -3783,7 +3726,7 @@ do
         local sg = Instance.new("ScreenGui")
         sg.Name = "TN_Hub_AimFOV"
         sg.ResetOnSpawn = false
-        sg.IgnoreGuiInset = true
+        sg.IgnoreGuiInset = false
         sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
         sg.DisplayOrder = 50
         sg.Parent = PlayerGui
@@ -3821,6 +3764,38 @@ do
         aimRedLine = line
     end
 
+    local function aimGetTorsoPart(model)
+        if not model then return nil end
+        local part = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
+            or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+        if part and part:IsA("BasePart") then return part end
+        return nil
+    end
+
+    -- 取得紅線終點：鎖定目標的軀幹（UpperTorso／Torso，找不到才退回其他部位）
+    local function aimGetTargetTorsoPos(target)
+        if not target then return nil end
+        local torso = aimGetTorsoPart(target.model)
+        if torso then return torso.Position end
+        if target.part and target.part.Parent then return target.part.Position end
+        return target.pos
+    end
+
+    -- 取得紅線起點：自己角色軀幹投影到畫面上的座標（不是滑鼠、也不是 Head）
+    local function aimGetSelfScreenPos(cam)
+        if not cam then return nil end
+        local char = LocalPlayer.Character
+        local myTorso = char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+            or char:FindFirstChild("HumanoidRootPart"))
+        if not myTorso or not myTorso:IsA("BasePart") then return nil end
+        local sp = cam:WorldToViewportPoint(myTorso.Position)
+        local vp = cam.ViewportSize
+        if sp.Z <= 0.01 then return nil end
+        -- 第一人稱時自己的身體常落在畫面外，超過畫面範圍就退回畫面中心
+        if sp.X < 0 or sp.Y < 0 or sp.X > vp.X or sp.Y > vp.Y then return nil end
+        return Vector2.new(sp.X, sp.Y)
+    end
+
     local function aimUpdateOverlay()
         if not (fovCircleVisible or aimRedlineVisible) then
             if aimFovCircle then aimFovCircle.Visible = false end
@@ -3830,28 +3805,30 @@ do
         aimEnsureOverlay()
         local cam = workspace.CurrentCamera
         if not cam or not aimOverlayGui or not aimOverlayGui.Parent then return end
-        local origin2D = aimGetOrigin2D(cam)
+        local center2D = aimGetFovCenter(cam)
 
         if aimFovCircle then
             aimFovCircle.Visible = fovCircleVisible
             if fovCircleVisible then
-                aimFovCircle.Position = UDim2.fromOffset(origin2D.X, origin2D.Y)
+                aimFovCircle.Position = UDim2.fromOffset(center2D.X, center2D.Y)
             end
         end
 
         if aimRedLine then
             local showLine = false
             local target = aimTarget
-            if aimRedlineVisible and aimM1REnabled and target and target.part and target.part.Parent then
-                local sp = cam:WorldToViewportPoint(target.pos)
-                if sp.Z > 0.01 then
+            if aimRedlineVisible and target and target.part and target.part.Parent then
+                local torsoPos = aimGetTargetTorsoPos(target)
+                local sp = torsoPos and cam:WorldToViewportPoint(torsoPos) or nil
+                if sp and sp.Z > 0.01 then
+                    local start2D = aimGetSelfScreenPos(cam) or center2D
                     local tx, ty = sp.X, sp.Y
-                    local dx = tx - origin2D.X
-                    local dy = ty - origin2D.Y
+                    local dx = tx - start2D.X
+                    local dy = ty - start2D.Y
                     local len = math.sqrt(dx * dx + dy * dy)
                     if len > 0.5 then
                         aimRedLine.Visible = true
-                        aimRedLine.Position = UDim2.fromOffset((origin2D.X + tx) * 0.5, (origin2D.Y + ty) * 0.5)
+                        aimRedLine.Position = UDim2.fromOffset((start2D.X + tx) * 0.5, (start2D.Y + ty) * 0.5)
                         aimRedLine.Size = UDim2.fromOffset(len, 2)
                         aimRedLine.Rotation = math.deg(math.atan2(dy, dx))
                         showLine = true
@@ -3869,7 +3846,6 @@ do
         pcall(aimUpdateOverlay)
     end
 
-    -- 7) 每幀更新目標、Tool.MousePos、fallback 的 Mouse 模組寫入、FOV 覆蓋層與每秒除錯 log
     local aimRenderConn = nil
     aimRenderConn = RunService.RenderStepped:Connect(function()
         if not aimIsSessionActive() then
@@ -3889,7 +3865,7 @@ do
         local now = os.clock()
         if now - aimLastScan >= AIM_TARGET_REFRESH then
             aimLastScan = now
-            if aimM1REnabled then
+            if aimM1REnabled or aimRedlineVisible then
                 pcall(aimRefreshTargets)
             else
                 aimTarget = nil
@@ -3922,7 +3898,7 @@ do
 
         if now - aimLastLog >= 1 then
             aimLastLog = now
-            if aimM1REnabled then
+            if aimM1REnabled or aimRedlineVisible then
                 if aimTarget then
                     print(
                         "[TN Hub][自瞄] 鎖定目標:", aimTarget.name,
@@ -3981,10 +3957,6 @@ do
 end
 
 -- ===== 6.14 自動保存配置（設置 Tab） =====
--- 所有開關都帶 Flag 並註冊到同一個 WindUI 設定檔（TN_AutoSave）；
--- 開啟「自動保存配置」後，會把開關狀態（含飛行開關）與飛行速度／速度限制／跳躍高度存進設定檔，
--- 飛行面板只保存速度，面板生成位置維持程式內固定的 SPAWN_SCALE_X/Y，不保存位置；
--- 下次注入時由 WindUI 自動載入開關，並在腳本啟動 1.5 秒後補套用四個數值，成功載入時跳通知。
 do
     local AUTO_SAVE_SETTLE = 1.5
     local AUTO_SAVE_POLL_INTERVAL = 0.5
@@ -4039,7 +4011,6 @@ do
         return true
     end
 
-    -- 飛行速度、飛行開關變動時，短暫延遲後立即存檔（避免拖動加速時每一幀都寫檔）
     local tnSaveScheduled = false
     local function tnScheduleSave()
         if not (tnAutoSaveEnabled and tnAutoSaveReady and tnAutoConfig) then return end
@@ -4095,7 +4066,6 @@ do
             if state then
                 tnSaveConfig(false)
             else
-                -- 關閉時也存一次，把「自動保存配置 = 關」記下來；之後不再自動存
                 tnSaveConfig(true)
             end
         end,
@@ -4105,7 +4075,6 @@ do
         task.wait(AUTO_SAVE_SETTLE)
         if _G.TNHub_Session ~= SESSION_ID then return end
 
-        -- WindUI 的自動載入約在 0.5 秒時套用完開關，這裡再補上三個數值
         if tnAutoConfig then
             tnApplySavedNumbers()
         end
@@ -4115,7 +4084,6 @@ do
             tnSaveConfig(true)
         end
 
-        -- 有舊配置且已成功載入時，跳出「配置加載成功」通知
         local tnConfigLoaded = false
         if tnAutoConfigHadSavedFile and type(tnAutoConfig) == "table"
            and type(tnAutoConfig.Get) == "function" then
@@ -4187,7 +4155,7 @@ floatStroke.Thickness = 2
 floatStroke.Color = Color3.fromHex("#1f2a1f")
 floatStroke.Parent = floatBtn
 
--- ===== 8. 定位 WindUI 主窗口（排除悬浮按钮与飞行面板） =====
+-- ===== 8. 定位 WindUI 主窗口 =====
 
 local windScreenGui = nil
 local mainFrame = nil
@@ -4325,7 +4293,7 @@ local function openMainWindow()
     if mainFrame then mainFrame.Visible = true end
 end
 
--- ===== 9. 标题栏三按钮绑定（最右 X、中间放大、最左 -） =====
+-- ===== 9. 标题栏三按钮绑定 =====
 
 local boundTitleButtons = {}
 local xPending = false
@@ -4669,4 +4637,4 @@ pcall(function()
     })
 end)
 
-print("[TN Hub] UI 骨架 v2.6 加载完成")
+print("[TN Hub] UI 骨架 v2.7 加载完成")
