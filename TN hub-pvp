@@ -34,6 +34,8 @@ for _, container in ipairs(containers) do
         if oldFly then oldFly:Destroy() end
         local oldEsp = container:FindFirstChild("TN_Hub_ESP")
         if oldEsp then oldEsp:Destroy() end
+        local oldAimFov = container:FindFirstChild("TN_Hub_AimFOV")
+        if oldAimFov then oldAimFov:Destroy() end
     end)
 end
 
@@ -132,7 +134,7 @@ local RegisterAttack = Net:WaitForChild("RE/RegisterAttack")
 local RegisterHit = Net:WaitForChild("RE/RegisterHit")
 
 local fastAttackEnabled = false
-local FAST_ATTACK_DELAY = 0.08
+local FAST_ATTACK_DELAY = 0.05
 local ATTACK_RANGE_DEFAULT = 200
 local ATTACK_RANGE_MIN = 50
 local ATTACK_RANGE_MAX = 1000
@@ -325,6 +327,63 @@ local fastAttackToggle = TabQuick:Toggle({
     Callback = function(state)
         fastAttackEnabled = state
         print("[TN Hub] 快速攻击开关 ->", state, "範圍:", attackRangeValue)
+    end,
+})
+
+-- ===== 6.2 FOV Tab 的控件（自瞄相關） =====
+TabFov:Divider()
+
+local aimM1REnabled = false
+local aimM1RNotifyToggle = nil
+local fovCircleVisible = false
+local aimRedlineVisible = false
+local aimOverlayNotify = nil
+
+TabFov:Toggle({
+    Title = "顯示FOV範圍圓圈",
+    Value = false,
+    Flag = "fov_circle",
+    Callback = function(state)
+        fovCircleVisible = state
+        if type(aimOverlayNotify) == "function" then
+            pcall(aimOverlayNotify)
+        end
+        print("[TN Hub] 顯示FOV範圍圓圈 ->", state)
+    end,
+})
+
+TabFov:Toggle({
+    Title = "顯示鎖定紅線",
+    Value = false,
+    Flag = "aim_redline",
+    Callback = function(state)
+        aimRedlineVisible = state
+        if type(aimOverlayNotify) == "function" then
+            pcall(aimOverlayNotify)
+        end
+        print("[TN Hub] 顯示鎖定紅線 ->", state)
+    end,
+})
+
+TabFov:Toggle({
+    Title = "M1和R自瞄",
+    Value = false,
+    Flag = "aim_m1_r",
+    Callback = function(state)
+        aimM1REnabled = state
+        if type(aimM1RNotifyToggle) == "function" then
+            pcall(aimM1RNotifyToggle, state)
+        end
+        print("[TN Hub] M1和R自瞄 ->", state)
+    end,
+})
+
+TabFov:Toggle({
+    Title = "技能自瞄",
+    Value = false,
+    Flag = "aim_skill",
+    Callback = function(state)
+        print("[TN Hub] 技能自瞄 ->", state)
     end,
 })
 
@@ -3033,9 +3092,897 @@ TabVisual:Toggle({
 
 end
 
+-- ===== 6.13.1 M1和R自瞄與 FOV 圓圈／鎖定紅線（FOV 分頁） =====
+-- 原理：
+-- 1) 目標選擇：只選玩家（不選怪物）；排除自己、同隊伍／同陣營（Team 相同、Marines 同陣營、Allies 名單）、
+--    以及沒有開啟 PvP 模式的玩家（沿用 ESP 的 isEspPvpEnabled 判斷）。
+--    在 FOV 圓圈半徑（1500px）內，選世界距離最近的玩家當唯一鎖定目標；
+--    M1 自瞄、R（Soru）自瞄與鎖定紅線全部共用這個 aimTarget，確保三者瞄準同一個人。
+-- 2) M1：手持戰鬥工具時，把遊戲讀到的滑鼠命中點（PlayerMouse／ReplicatedStorage.Mouse／Tool.MousePos）
+--    和工具送出的 M1 Remote 參數改成 aimTarget，不移動玩家自己的滑鼠游標（silent aim）。
+-- 3) R 閃步（Soru）：按 R 時把 Soru 讀到的滑鼠 Hit 換成 aimTarget；
+--    PC 用 PlayerMouse hook，並在執行器支援 filtergc 時直接接手 Soru 腳本裡的滑鼠 upvalue。
+-- 4) Z／X／C／V／F 技能鍵與 CommE／CommF_ 技能指令期間會暫停自瞄，避免影響之後的「技能自瞄」。
+-- 5) 龍炮自動射擊（6.12）由腳本自己的執行緒發送 Remote，__namecall hook 會用 checkcaller() 跳過自己人，
+--    所以自動射擊仍使用龍炮本身的自瞄；只有玩家手動 M1 才會套用這裡的自瞄。
+-- 6) 顯示FOV範圍圓圈（紅色圓、半徑 1500px）與顯示鎖定紅線（從畫面準心／滑鼠原點連到 aimTarget）都由這裡每幀更新。
+do
+    local AIM_FOV_RADIUS = 1500           -- FOV 自瞄範圍圓圈半徑（螢幕像素）；圓圈、目標篩選與 R 共用
+    local AIM_MAX_DISTANCE = 5000         -- 最遠世界距離（避免選到地圖另一端的玩家）
+    local AIM_TARGET_REFRESH = 0.05       -- 目標重新掃描間隔（秒）
+    local AIM_SKILL_GRACE = 0.70          -- 技能鍵放開後暫停自瞄的秒數（給按住集氣技能用）
+    local AIM_R_GRACE = 0.35              -- R 放開後仍套用 R 自瞄的秒數（Soru 在放開時觸發）
+    local AIM_SORU_RETRY_INTERVAL = 1.5   -- 找不到 Soru 腳本函式時的重試間隔
+    local AIM_OVERLAY_COLOR = Color3.fromRGB(255, 40, 40)
+
+    local aimTarget = nil
+    local aimLastScan = 0
+    local aimLastLog = 0
+    local aimSoruOriginalRead = false
+
+    local aimPlayerMouse = nil
+    pcall(function() aimPlayerMouse = LocalPlayer:GetMouse() end)
+
+    local function aimIsSessionActive()
+        return _G.TNHub_Session == SESSION_ID
+    end
+
+    local function aimIsModelAlive(model)
+        if not model or not model.Parent then return false end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return false end
+        local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+        return root ~= nil and root:IsA("BasePart")
+    end
+
+    local function aimIsCombatTool(tool)
+        if not tool or not tool.Parent then return false end
+        local tip = tool.ToolTip
+        if tip == "Melee" or tip == "Sword" or tip == "Blox Fruit" or tip == "Gun" then
+            return true
+        end
+        if tool:FindFirstChild("LeftClickRemote") or tool:FindFirstChild("RemoteFunctionShoot")
+           or tool:FindFirstChild("MousePos") then
+            return true
+        end
+        return false
+    end
+
+    local function aimGetCombatTool()
+        local char = LocalPlayer.Character
+        if not char then return nil end
+        local tool = char:FindFirstChildOfClass("Tool")
+        if aimIsCombatTool(tool) then return tool end
+        return nil
+    end
+
+    local function aimIsTyping()
+        local ok, box = pcall(function() return UIS:GetFocusedTextBox() end)
+        return ok and box ~= nil
+    end
+
+    local function aimGetOrigin2D(cam)
+        if not cam then return Vector2.zero end
+        if UIS.MouseBehavior == Enum.MouseBehavior.LockCenter
+           or (UIS.TouchEnabled and not UIS.MouseEnabled) then
+            local vp = cam.ViewportSize
+            return Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+        end
+        return UIS:GetMouseLocation()
+    end
+
+    -- 隊伍／聯盟名單檢查：不把隊友與自己在 Allies 名單中的玩家當目標
+    local function aimIsAllyListed(plr)
+        local result = false
+        pcall(function()
+            local main = PlayerGui:FindFirstChild("Main")
+            local allies = main and main:FindFirstChild("Allies")
+            local container = allies and allies:FindFirstChild("Container")
+            local alliesFrame = container and container:FindFirstChild("Allies")
+            local scrolling = alliesFrame and alliesFrame:FindFirstChild("ScrollingFrame")
+            local frame = scrolling and scrolling:FindFirstChild("Frame")
+            if frame and frame:FindFirstChild(plr.Name) then
+                result = true
+            end
+        end)
+        return result
+    end
+
+    local function aimIsValidPlayer(plr, char)
+        if plr == LocalPlayer then return false end
+        if not aimIsModelAlive(char) then return false end
+        -- 只瞄有開啟 PvP 模式的玩家（未開啟 PvP 的目標直接跳過，換下一個敵人）
+        if not isEspPvpEnabled(plr, char) then return false end
+        -- 同陣營／同隊伍玩家不瞄準（一般 Team 相同，或雙方都是 Marines，或列在 Allies 名單）
+        local myTeam, theirTeam = LocalPlayer.Team, plr.Team
+        if myTeam and theirTeam and myTeam == theirTeam then return false end
+        if myTeam and theirTeam and myTeam.Name == "Marines" and theirTeam.Name == "Marines" then
+            return false
+        end
+        if aimIsAllyListed(plr) then return false end
+        return true
+    end
+
+    local function aimPickChestPart(char)
+        local part = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+            or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+        if part and part:IsA("BasePart") then return part end
+        return nil
+    end
+
+    local function aimPickPrimaryPart(char)
+        local part = char.PrimaryPart or char:FindFirstChild("HumanoidRootPart")
+            or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+        if part and part:IsA("BasePart") then return part end
+        return nil
+    end
+
+    local function aimRefreshTargets()
+        local cam = workspace.CurrentCamera
+        local char = LocalPlayer.Character
+        local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+        if not cam or not myRoot then
+            aimTarget = nil
+            return
+        end
+
+        local myPos = myRoot.Position
+        local origin2D = aimGetOrigin2D(cam)
+        local best, bestWorldDist = nil, math.huge
+
+        -- 只掃描玩家；必須在 FOV 圓圈（半徑 1500px）內，取世界距離最近的有效玩家
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local pChar = plr.Character
+            if aimIsValidPlayer(plr, pChar) then
+                local part = aimPickChestPart(pChar)
+                if part then
+                    local worldDist = (part.Position - myPos).Magnitude
+                    if worldDist <= AIM_MAX_DISTANCE and worldDist < bestWorldDist then
+                        local sp = cam:WorldToViewportPoint(part.Position)
+                        if sp.Z > 0.35 then
+                            local sd = (Vector2.new(sp.X, sp.Y) - origin2D).Magnitude
+                            if sd <= AIM_FOV_RADIUS then
+                                bestWorldDist = worldDist
+                                best = {
+                                    kind = "玩家", name = plr.Name, player = plr, model = pChar,
+                                    part = part, pos = part.Position,
+                                    screenDist = sd, worldDist = worldDist,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        aimTarget = best
+    end
+
+    -- 技能鍵／R 鍵狀態：R 放開後仍保留一小段時間；技能鍵則暫停自瞄
+    local aimRKeyDown = false
+    local aimRKeyGraceUntil = 0
+    local aimSkillKeyDown = false
+    local aimSkillKeyGraceUntil = 0
+    local AIM_SKILL_KEYS = {
+        [Enum.KeyCode.Z] = true,
+        [Enum.KeyCode.X] = true,
+        [Enum.KeyCode.C] = true,
+        [Enum.KeyCode.V] = true,
+        [Enum.KeyCode.F] = true,
+    }
+
+    local function aimSkillWindowActive()
+        if aimSkillKeyDown then return true end
+        local now = os.clock()
+        if now < aimSkillKeyGraceUntil then return true end
+        for key in pairs(AIM_SKILL_KEYS) do
+            if UIS:IsKeyDown(key) then return true end
+        end
+        return false
+    end
+
+    local function aimRWindowActive()
+        if aimRKeyDown then return true end
+        if os.clock() < aimRKeyGraceUntil then return true end
+        return UIS:IsKeyDown(Enum.KeyCode.R)
+    end
+
+    UIS.InputBegan:Connect(function(input)
+        if not aimIsSessionActive() then return end
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            local key = input.KeyCode
+            if key == Enum.KeyCode.R then
+                aimRKeyDown = true
+                aimRKeyGraceUntil = os.clock() + AIM_R_GRACE
+            elseif AIM_SKILL_KEYS[key] then
+                aimSkillKeyDown = true
+                aimSkillKeyGraceUntil = os.clock() + AIM_SKILL_GRACE
+            end
+        end
+    end)
+
+    UIS.InputEnded:Connect(function(input)
+        if not aimIsSessionActive() then return end
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            local key = input.KeyCode
+            if key == Enum.KeyCode.R then
+                aimRKeyDown = false
+                aimRKeyGraceUntil = os.clock() + AIM_R_GRACE
+            elseif AIM_SKILL_KEYS[key] then
+                aimSkillKeyDown = false
+                aimSkillKeyGraceUntil = os.clock() + AIM_SKILL_GRACE
+            end
+        end
+    end)
+
+    -- 目前應該套用的自瞄目標與模式：
+    -- 回傳 target, mode（"R" 或 "M1"）, tool
+    local function aimGetActiveOverride()
+        if not aimIsSessionActive() or not aimM1REnabled then return nil end
+        if aimIsTyping() then return nil end
+        if aimSkillWindowActive() then return nil end
+
+        -- M1 與 R 共用同一個 aimTarget，確保自瞄與鎖定紅線指向同一位玩家
+        if aimRWindowActive() then
+            if aimTarget and aimTarget.part and aimTarget.part.Parent then
+                return aimTarget, "R", nil
+            end
+            return nil -- FOV 內沒有有效玩家就維持原本滑鼠方向
+        end
+
+        local tool = aimGetCombatTool()
+        if tool and aimTarget and aimTarget.part and aimTarget.part.Parent then
+            return aimTarget, "M1", tool
+        end
+        return nil
+    end
+
+    local aimHookStatus = {
+        index = false,
+        namecall = false,
+        rsMouse = false,
+        soruProxy = false,
+    }
+
+    -- 安裝 game 的 metatable hook（優先使用執行器的 hookmetamethod，失敗才退回 getrawmetatable）
+    local function aimInstallGameMetaHook(metaName, handler)
+        local holder = { old = nil }
+        local function hookInner(...)
+            local old = holder.old
+            if type(old) ~= "function" then return nil end
+            return handler(old, ...)
+        end
+        local hookFn = hookInner
+        if type(newcclosure) == "function" then
+            local okWrap, wrapped = pcall(newcclosure, hookInner)
+            if okWrap and type(wrapped) == "function" then hookFn = wrapped end
+        end
+        if type(hookmetamethod) == "function" then
+            local ok = pcall(function()
+                holder.old = hookmetamethod(game, metaName, hookFn)
+            end)
+            if ok and type(holder.old) == "function" then return true end
+            holder.old = nil
+        end
+        local okRaw = pcall(function()
+            local mt = getrawmetatable(game)
+            if not mt then return end
+            local old = mt[metaName]
+            if type(old) ~= "function" then return end
+            holder.old = old
+            if type(setreadonly) == "function" then pcall(setreadonly, mt, false) end
+            mt[metaName] = hookFn
+            if type(setreadonly) == "function" then pcall(setreadonly, mt, true) end
+        end)
+        return okRaw and type(holder.old) == "function"
+    end
+
+    -- M1 Remote 參數改寫（只改遊戲自己發出的 M1；腳本自己發的會由 checkcaller() 跳過）
+    local AIM_TOOL_REMOTE_NAMES = {
+        LeftClickRemote = true,
+        RemoteFunctionShoot = true,
+        ShootFunction = true,
+        RemoteEvent = true,
+        RemoteFunction = true,
+        ShootEvent = true,
+        FireEvent = true,
+    }
+
+    local function aimCouldBeM1RemoteName(name)
+        if AIM_TOOL_REMOTE_NAMES[name] then return true end
+        if name == "RE/ShootGunEvent" then return true end
+        if string.sub(name, 1, 8) == "RE/Shoot" or string.sub(name, 1, 8) == "RF/Shoot" then
+            return true
+        end
+        return false
+    end
+
+    local function aimIsM1Remote(selfObj, tool)
+        local name = selfObj.Name
+        if name == "LeftClickRemote" or name == "RemoteFunctionShoot" or name == "ShootFunction"
+           or name == "RE/ShootGunEvent" or string.sub(name, 1, 8) == "RE/Shoot"
+           or string.sub(name, 1, 8) == "RF/Shoot" then
+            return true
+        end
+        if AIM_TOOL_REMOTE_NAMES[name] and tool and selfObj:IsDescendantOf(tool) then
+            return true
+        end
+        return false
+    end
+
+    local function aimRewriteVector(v, target, originPos)
+        local mag = v.Magnitude
+        if mag >= 0.85 and mag <= 1.15 then
+            local d = target.pos - originPos
+            if d.Magnitude > 0.01 then return d.Unit end
+            return v
+        end
+        -- 太靠近自身（槍口、施法起點）的向量保留，避免把出生點改成目標位置
+        if (v - originPos).Magnitude <= 12 then return v end
+        return target.pos
+    end
+
+    local function aimRewriteTable(tbl, target, originPos, depth)
+        if depth > 2 then return false end
+        local changed = false
+        for k, v in pairs(tbl) do
+            local tv = typeof(v)
+            if tv == "Vector3" then
+                local rv = aimRewriteVector(v, target, originPos)
+                if rv ~= v then tbl[k] = rv; changed = true end
+            elseif tv == "Instance" and v:IsA("BasePart") then
+                local char = LocalPlayer.Character
+                if not (char and v:IsDescendantOf(char)) and target.part and target.part.Parent then
+                    tbl[k] = target.part
+                    changed = true
+                end
+            elseif type(v) == "table" then
+                if aimRewriteTable(v, target, originPos, depth + 1) then changed = true end
+            end
+        end
+        return changed
+    end
+
+    local function aimRewriteM1RemoteArgs(selfObj, target, args)
+        local ok, changed = pcall(function()
+            local name = selfObj.Name
+            local allowPart = (name ~= "LeftClickRemote")
+            local char = LocalPlayer.Character
+            local originPos = (char and char:GetPivot().Position) or Vector3.zero
+            local didChange = false
+            for i = 1, args.n do
+                local v = args[i]
+                local tv = typeof(v)
+                if tv == "Vector3" then
+                    local rv = aimRewriteVector(v, target, originPos)
+                    if rv ~= v then args[i] = rv; didChange = true end
+                elseif allowPart and tv == "Instance" and v:IsA("BasePart") then
+                    if not (char and v:IsDescendantOf(char)) and target.part and target.part.Parent then
+                        args[i] = target.part
+                        didChange = true
+                    end
+                elseif allowPart and type(v) == "table" then
+                    if aimRewriteTable(v, target, originPos, 1) then didChange = true end
+                end
+            end
+            return didChange
+        end)
+        return ok and changed == true
+    end
+
+    local AIM_SKILL_COMMANDS = { z = true, x = true, c = true, v = true, f = true }
+
+    -- 1) PlayerMouse 的 Hit／Target 讀取改寫（影響遊戲手動 M1、R Soru 等讀 PlayerMouse 的程式）
+    aimHookStatus.index = aimInstallGameMetaHook("__index", function(old, selfObj, key)
+        if selfObj == aimPlayerMouse and not aimSoruOriginalRead and (key == "Hit" or key == "Target") then
+            if not (type(checkcaller) == "function" and checkcaller()) then
+                local target = aimGetActiveOverride()
+                if target and target.part and target.part.Parent then
+                    if key == "Hit" then return CFrame.new(target.pos) end
+                    return target.part
+                end
+            end
+        end
+        return old(selfObj, key)
+    end)
+
+    -- 2) __namecall：改寫遊戲手動 M1 的攻擊 Remote 參數，並偵測技能指令以暫停自瞄
+    if type(checkcaller) == "function" then
+        aimHookStatus.namecall = aimInstallGameMetaHook("__namecall", function(old, selfObj, ...)
+            if checkcaller() then
+                return old(selfObj, ...)
+            end
+            if not aimIsSessionActive() or not aimM1REnabled then
+                return old(selfObj, ...)
+            end
+
+            local method = ""
+            local okM, m = pcall(getnamecallmethod)
+            if okM and type(m) == "string" then method = string.lower(m) end
+            if method == "fireserver" or method == "invokeserver" or method == "fireasync" then
+                local selfName = selfObj.Name
+                if selfName == "CommE" or selfName == "CommF_" then
+                    local first = select(1, ...)
+                    if type(first) == "string" and AIM_SKILL_COMMANDS[string.lower(first)] then
+                        aimSkillKeyGraceUntil = math.max(aimSkillKeyGraceUntil, os.clock() + AIM_SKILL_GRACE)
+                    end
+                elseif aimCouldBeM1RemoteName(selfName) then
+                    local target, mode, tool = aimGetActiveOverride()
+                    if target and mode == "M1" and tool and aimIsM1Remote(selfObj, tool) then
+                        local args = table.pack(...)
+                        if aimRewriteM1RemoteArgs(selfObj, target, args) then
+                            return old(selfObj, table.unpack(args, 1, args.n))
+                        end
+                    end
+                end
+            end
+            return old(selfObj, ...)
+        end)
+    end
+
+    -- 3) 遊戲自訂 ReplicatedStorage.Mouse 模組的 Hit／Target／Origin／UnitRay 攔截
+    local aimRsMouseTbl = nil
+    local aimRsMouseDirectFallback = false
+
+    local function aimInstallRsMouseHook()
+        pcall(function()
+            local mod = ReplicatedStorage:FindFirstChild("Mouse")
+            if not mod or not mod:IsA("ModuleScript") then return end
+            local okReq, tbl = pcall(require, mod)
+            if okReq and type(tbl) == "table" then aimRsMouseTbl = tbl end
+        end)
+        if not aimRsMouseTbl then return false end
+
+        local holder = { old = nil }
+        local function hookInner(selfObj, key)
+            if not (type(checkcaller) == "function" and checkcaller()) then
+                local target = aimGetActiveOverride()
+                if target and target.part and target.part.Parent then
+                    local cam = workspace.CurrentCamera
+                    local camPos = cam and cam.CFrame.Position or Vector3.zero
+                    if key == "Hit" then
+                        return CFrame.new(target.pos)
+                    elseif key == "Target" then
+                        return target.part
+                    elseif key == "Origin" and cam then
+                        return CFrame.lookAt(camPos, target.pos)
+                    elseif key == "UnitRay" and cam then
+                        local d = target.pos - camPos
+                        if d.Magnitude > 0.01 then
+                            return Ray.new(camPos, d.Unit)
+                        end
+                    end
+                end
+            end
+            return holder.old(selfObj, key)
+        end
+        local hookFn = hookInner
+        if type(newcclosure) == "function" then
+            local okWrap, wrapped = pcall(newcclosure, hookInner)
+            if okWrap and type(wrapped) == "function" then hookFn = wrapped end
+        end
+
+        local ok = pcall(function()
+            local mt = getrawmetatable(aimRsMouseTbl)
+            if not mt then return end
+            local old = mt.__index
+            if type(old) == "table" then
+                local oldTable = old
+                old = function(t, k) return oldTable[k] end
+            end
+            if type(old) ~= "function" then return end
+            holder.old = old
+            if type(setreadonly) == "function" then pcall(setreadonly, mt, false) end
+            mt.__index = hookFn
+            if type(setreadonly) == "function" then pcall(setreadonly, mt, true) end
+        end)
+        if ok and type(holder.old) == "function" then
+            aimHookStatus.rsMouse = true
+            return true
+        end
+        aimRsMouseDirectFallback = true
+        return false
+    end
+    aimInstallRsMouseHook()
+
+    -- 4) Soru 腳本滑鼠 upvalue 接手（PC R 與手機 Soru 按鈕都吃這個；需要 filtergc）
+    local aimSoruProxy = nil
+    local aimSoruFunction = nil
+    local aimSoruLastTry = 0
+
+    local function aimReadUpvalueList(fn)
+        if type(debug) == "table" and type(debug.getupvalues) == "function" then
+            local ok, list = pcall(debug.getupvalues, fn)
+            if ok and type(list) == "table" then return list end
+        end
+        if type(getupvalues) == "function" then
+            local ok, list = pcall(getupvalues, fn)
+            if ok and type(list) == "table" then return list end
+        end
+        return nil
+    end
+
+    local function aimWriteUpvalue(fn, index, value)
+        if type(debug) == "table" and type(debug.setupvalue) == "function" then
+            local ok = pcall(debug.setupvalue, fn, index, value)
+            if ok then return true end
+        end
+        if type(setupvalue) == "function" then
+            local ok = pcall(setupvalue, fn, index, value)
+            if ok then return true end
+        end
+        return false
+    end
+
+    local function aimSoruAutoAimAllowed()
+        if not (aimIsSessionActive() and aimM1REnabled) then return false end
+        if aimIsTyping() or aimSkillWindowActive() then return false end
+        return true
+    end
+
+    local function aimGetSoruProxy()
+        if aimSoruProxy then return aimSoruProxy end
+        if not aimPlayerMouse then return nil end
+        local proxy = setmetatable({}, {
+            __index = function(_, key)
+                if key == "Hit" then
+                    if aimSoruAutoAimAllowed() then
+                        local t = aimTarget
+                        if t and t.part and t.part.Parent then
+                            return CFrame.new(t.pos)
+                        end
+                    end
+                    aimSoruOriginalRead = true
+                    local okV, v = pcall(function() return aimPlayerMouse.Hit end)
+                    aimSoruOriginalRead = false
+                    if okV then return v end
+                    return CFrame.new()
+                elseif key == "Target" then
+                    if aimSoruAutoAimAllowed() then
+                        local t = aimTarget
+                        if t and t.part and t.part.Parent then return t.part end
+                    end
+                    aimSoruOriginalRead = true
+                    local okV, v = pcall(function() return aimPlayerMouse.Target end)
+                    aimSoruOriginalRead = false
+                    if okV then return v end
+                    return nil
+                end
+                local okV, v = pcall(function() return aimPlayerMouse[key] end)
+                if not okV then return nil end
+                if type(v) == "function" then
+                    return function(_, ...)
+                        return v(aimPlayerMouse, ...)
+                    end
+                end
+                return v
+            end,
+        })
+        aimSoruProxy = proxy
+        return proxy
+    end
+
+    local function aimSoruFunctionValid(fn)
+        if type(fn) ~= "function" then return false end
+        local char = LocalPlayer.Character
+        if not char then return false end
+        local ok, valid = pcall(function()
+            local env = getfenv(fn)
+            local sc = env and env.script
+            if typeof(sc) == "Instance" then
+                return sc.Parent ~= nil and sc:IsDescendantOf(char)
+            end
+            return false
+        end)
+        return ok and valid == true
+    end
+
+    local function aimInitSoruProxy()
+        if aimSoruProxy and aimSoruFunctionValid(aimSoruFunction) then
+            aimHookStatus.soruProxy = true
+            return true
+        end
+        aimSoruProxy = nil
+        aimSoruFunction = nil
+        aimHookStatus.soruProxy = false
+        if type(filtergc) ~= "function" or not aimPlayerMouse then return false end
+        local char = LocalPlayer.Character
+        if not char then return false end
+
+        local okList, lists = pcall(filtergc, "function", { Constants = { "SoruCharges", "LastUse", "mobileSoru" } })
+        if not okList or type(lists) ~= "table" then return false end
+
+        for _, fn in ipairs(lists) do
+            if type(fn) == "function" and aimSoruFunctionValid(fn) then
+                local foundKey = nil
+                local ups = aimReadUpvalueList(fn)
+                if ups then
+                    for key, v in pairs(ups) do
+                        if v == aimPlayerMouse then
+                            foundKey = key
+                            break
+                        end
+                    end
+                end
+                if foundKey == nil and type(debug) == "table" and type(debug.getupvalue) == "function" then
+                    for i = 1, 150 do
+                        local okGet, nameOrVal, val = pcall(debug.getupvalue, fn, i)
+                        if not okGet then break end
+                        local v = val
+                        if v == nil and nameOrVal ~= nil and type(nameOrVal) ~= "string" then v = nameOrVal end
+                        if v == aimPlayerMouse then
+                            foundKey = i
+                            break
+                        end
+                        if nameOrVal == nil and val == nil then break end
+                    end
+                end
+                if foundKey ~= nil then
+                    local proxy = aimGetSoruProxy()
+                    if proxy and aimWriteUpvalue(fn, foundKey, proxy) then
+                        aimSoruFunction = fn
+                        aimHookStatus.soruProxy = true
+                        print("[TN Hub][自瞄] 已接手 Soru 腳本的滑鼠讀取")
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    -- 5) Tool.MousePos 同步（給需要讀 Tool.MousePos 的武器／技能用；只在自瞄生效時覆寫，失效後還原成實際滑鼠射線）
+    local aimLastMousePosTool = nil
+
+    local function aimRestoreToolMousePos(tool)
+        if not tool or not tool.Parent then return end
+        local mp = tool:FindFirstChild("MousePos")
+        if not mp or not mp:IsA("Vector3Value") then return end
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local origin2D = aimGetOrigin2D(cam)
+        local okRay, ray = pcall(function() return cam:ViewportPointToRay(origin2D.X, origin2D.Y) end)
+        if not okRay or not ray then return end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local char = LocalPlayer.Character
+        if char then params.FilterDescendantsInstances = { char } end
+        local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+        local val = hit and hit.Position or (ray.Origin + ray.Direction * 500)
+        pcall(function() mp.Value = val end)
+    end
+
+    local function aimSetToolMousePos(target, tool)
+        if target and tool then
+            local mp = tool:FindFirstChild("MousePos")
+            if mp and mp:IsA("Vector3Value") then
+                pcall(function() mp.Value = target.pos end)
+                aimLastMousePosTool = tool
+            end
+        elseif aimLastMousePosTool then
+            aimRestoreToolMousePos(aimLastMousePosTool)
+            aimLastMousePosTool = nil
+        end
+    end
+
+    -- 6) FOV 圓圈與鎖定紅線（2D 覆蓋層，掛在 PlayerGui 的 TN_Hub_AimFOV ScreenGui）
+    --    顯示FOV範圍圓圈：紅色空心圓，半徑固定 AIM_FOV_RADIUS（1500px），圓心跟隨自瞄原點（準心／滑鼠）
+    --    顯示鎖定紅線：從自瞄原點連到目前鎖定的 aimTarget（與 M1／R 自瞄同一個目標）
+    local aimOverlayGui = nil
+    local aimFovCircle = nil
+    local aimRedLine = nil
+
+    local function aimEnsureOverlay()
+        if aimOverlayGui and aimOverlayGui.Parent then return end
+        for _, container in ipairs(containers) do
+            pcall(function()
+                local old = container:FindFirstChild("TN_Hub_AimFOV")
+                if old then old:Destroy() end
+            end)
+        end
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "TN_Hub_AimFOV"
+        sg.ResetOnSpawn = false
+        sg.IgnoreGuiInset = true
+        sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        sg.DisplayOrder = 50
+        sg.Parent = PlayerGui
+        aimOverlayGui = sg
+
+        local circle = Instance.new("Frame")
+        circle.Name = "FovCircle"
+        circle.AnchorPoint = Vector2.new(0.5, 0.5)
+        circle.BackgroundTransparency = 1
+        circle.BorderSizePixel = 0
+        circle.Size = UDim2.fromOffset(AIM_FOV_RADIUS * 2, AIM_FOV_RADIUS * 2)
+        circle.Visible = false
+        circle.ZIndex = 1
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = circle
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = AIM_OVERLAY_COLOR
+        stroke.Thickness = 2
+        stroke.Transparency = 0.1
+        stroke.Parent = circle
+        circle.Parent = sg
+        aimFovCircle = circle
+
+        local line = Instance.new("Frame")
+        line.Name = "AimRedLine"
+        line.AnchorPoint = Vector2.new(0.5, 0.5)
+        line.BackgroundColor3 = AIM_OVERLAY_COLOR
+        line.BackgroundTransparency = 0.05
+        line.BorderSizePixel = 0
+        line.Size = UDim2.fromOffset(0, 2)
+        line.Visible = false
+        line.ZIndex = 2
+        line.Parent = sg
+        aimRedLine = line
+    end
+
+    local function aimUpdateOverlay()
+        if not (fovCircleVisible or aimRedlineVisible) then
+            if aimFovCircle then aimFovCircle.Visible = false end
+            if aimRedLine then aimRedLine.Visible = false end
+            return
+        end
+        aimEnsureOverlay()
+        local cam = workspace.CurrentCamera
+        if not cam or not aimOverlayGui or not aimOverlayGui.Parent then return end
+        local origin2D = aimGetOrigin2D(cam)
+
+        if aimFovCircle then
+            aimFovCircle.Visible = fovCircleVisible
+            if fovCircleVisible then
+                aimFovCircle.Position = UDim2.fromOffset(origin2D.X, origin2D.Y)
+            end
+        end
+
+        if aimRedLine then
+            local showLine = false
+            local target = aimTarget
+            if aimRedlineVisible and aimM1REnabled and target and target.part and target.part.Parent then
+                local sp = cam:WorldToViewportPoint(target.pos)
+                if sp.Z > 0.01 then
+                    local tx, ty = sp.X, sp.Y
+                    local dx = tx - origin2D.X
+                    local dy = ty - origin2D.Y
+                    local len = math.sqrt(dx * dx + dy * dy)
+                    if len > 0.5 then
+                        aimRedLine.Visible = true
+                        aimRedLine.Position = UDim2.fromOffset((origin2D.X + tx) * 0.5, (origin2D.Y + ty) * 0.5)
+                        aimRedLine.Size = UDim2.fromOffset(len, 2)
+                        aimRedLine.Rotation = math.deg(math.atan2(dy, dx))
+                        showLine = true
+                    end
+                end
+            end
+            if not showLine then
+                aimRedLine.Visible = false
+            end
+        end
+    end
+
+    aimOverlayNotify = function()
+        if not aimIsSessionActive() then return end
+        pcall(aimUpdateOverlay)
+    end
+
+    -- 7) 每幀更新目標、Tool.MousePos、fallback 的 Mouse 模組寫入、FOV 覆蓋層與每秒除錯 log
+    local aimRenderConn = nil
+    aimRenderConn = RunService.RenderStepped:Connect(function()
+        if not aimIsSessionActive() then
+            if aimRenderConn then
+                aimRenderConn:Disconnect()
+                aimRenderConn = nil
+            end
+            if aimOverlayGui then
+                pcall(function() aimOverlayGui:Destroy() end)
+                aimOverlayGui = nil
+                aimFovCircle = nil
+                aimRedLine = nil
+            end
+            return
+        end
+
+        local now = os.clock()
+        if now - aimLastScan >= AIM_TARGET_REFRESH then
+            aimLastScan = now
+            if aimM1REnabled then
+                pcall(aimRefreshTargets)
+            else
+                aimTarget = nil
+            end
+        end
+
+        if aimM1REnabled and type(filtergc) == "function" and not aimSoruProxy
+           and now - aimSoruLastTry >= AIM_SORU_RETRY_INTERVAL then
+            aimSoruLastTry = now
+            pcall(aimInitSoruProxy)
+        end
+
+        local target, mode, tool = aimGetActiveOverride()
+        if target and mode == "M1" and tool then
+            aimSetToolMousePos(target, tool)
+        else
+            aimSetToolMousePos(nil, nil)
+        end
+
+        if aimRsMouseDirectFallback and aimRsMouseTbl then
+            if target and target.part and target.part.Parent then
+                pcall(function()
+                    aimRsMouseTbl.Hit = CFrame.new(target.pos)
+                    aimRsMouseTbl.Target = target.part
+                end)
+            end
+        end
+
+        pcall(aimUpdateOverlay)
+
+        if now - aimLastLog >= 1 then
+            aimLastLog = now
+            if aimM1REnabled then
+                if aimTarget then
+                    print(
+                        "[TN Hub][自瞄] 鎖定目標:", aimTarget.name,
+                        "類型:", aimTarget.kind,
+                        "畫面:", string.format("%.0fpx", aimTarget.screenDist),
+                        "距離:", string.format("%.1fm", aimTarget.worldDist),
+                        "部件:", aimTarget.part and aimTarget.part.Name or "?"
+                    )
+                else
+                    print("[TN Hub][自瞄] FOV 內沒有可瞄準的玩家（需開啟 PvP 且非同陣營）")
+                end
+            end
+        end
+    end)
+
+    aimM1RNotifyToggle = function(state)
+        if not aimIsSessionActive() then return end
+        if state then
+            aimLastLog = 0
+            aimLastScan = 0
+            pcall(aimInitSoruProxy)
+            local tool = aimGetCombatTool()
+            print(
+                "[TN Hub][自瞄] 狀態:",
+                "PlayerMouse hook:", aimHookStatus.index,
+                "Namecall hook:", aimHookStatus.namecall,
+                "Soru 代理:", aimSoruProxy ~= nil,
+                "Mouse模組 hook:", aimHookStatus.rsMouse,
+                "手持工具:", tool and tool.Name or "無",
+                "FOV半徑:", AIM_FOV_RADIUS,
+                "FOV圓圈:", fovCircleVisible,
+                "鎖定紅線:", aimRedlineVisible,
+                "僅瞄玩家/PvP/非同陣營"
+            )
+            if not aimHookStatus.index and not aimHookStatus.namecall and not aimSoruProxy then
+                warn("[TN Hub][自瞄] 沒有可用的 hook（執行器可能不支援 hookmetamethod／filtergc），M1 和 R 自瞄可能無法生效")
+            end
+        else
+            pcall(aimSetToolMousePos, nil, nil)
+            aimTarget = nil
+            print("[TN Hub][自瞄] 已關閉 M1和R自瞄")
+        end
+        pcall(aimUpdateOverlay)
+    end
+
+    LocalPlayer.CharacterAdded:Connect(function()
+        task.wait(0.5)
+        if not aimIsSessionActive() then return end
+        aimTarget = nil
+        aimLastScan = 0
+        aimLastMousePosTool = nil
+        if aimM1REnabled then
+            pcall(aimInitSoruProxy)
+        end
+    end)
+end
+
 -- ===== 6.14 自動保存配置（設置 Tab） =====
 -- 所有開關都帶 Flag 並註冊到同一個 WindUI 設定檔（TN_AutoSave）；
--- 開啟「自動保存配置」後，會把開關狀態（含飛行開關）與飛行速度／速度限制／跳躍高度／快速攻擊範圍存進設定檔，
+-- 開啟「自動保存配置」後，會把開關狀態（含飛行開關）與飛行速度／速度限制／跳躍高度存進設定檔，
 -- 飛行面板只保存速度，面板生成位置維持程式內固定的 SPAWN_SCALE_X/Y，不保存位置；
 -- 下次注入時由 WindUI 自動載入開關，並在腳本啟動 1.5 秒後補套用四個數值，成功載入時跳通知。
 do
@@ -3055,7 +4002,6 @@ do
         snap["#flySpeed"] = flySpeed
         snap["#speedLimitValue"] = speedLimitValue
         snap["#jumpLimitValue"] = jumpLimitValue
-        snap["#attackRangeValue"] = attackRangeValue
         return snap
     end
 
@@ -3078,7 +4024,6 @@ do
             tnAutoConfig:Set("fly_speed", flySpeed)
             tnAutoConfig:Set("speed_limit_value", speedLimitValue)
             tnAutoConfig:Set("jump_limit_value", jumpLimitValue)
-            tnAutoConfig:Set("attack_range_value", attackRangeValue)
         end)
         local ok, err = pcall(function()
             tnAutoConfig:Save()
@@ -3115,12 +4060,11 @@ do
         if type(tnAutoConfig) ~= "table" or type(tnAutoConfig.Get) ~= "function" then
             return
         end
-        local savedFly, savedSpeed, savedJump, savedRange = nil, nil, nil, nil
+        local savedFly, savedSpeed, savedJump = nil, nil, nil
         pcall(function()
             savedFly = tnAutoConfig:Get("fly_speed")
             savedSpeed = tnAutoConfig:Get("speed_limit_value")
             savedJump = tnAutoConfig:Get("jump_limit_value")
-            savedRange = tnAutoConfig:Get("attack_range_value")
         end)
         if type(savedFly) == "number" then
             setFlySpeed(savedFly)
@@ -3135,16 +4079,13 @@ do
             if jumpLimitBox then jumpLimitBox.Text = tostring(jumpLimitValue) end
             if jumpLimitEnabled then applyJumpLimit() end
         end
-        if type(savedRange) == "number" then
-            attackRangeValue = clampAttackRange(savedRange)
-        end
     end
 
     TabSettings:Divider()
 
     TabSettings:Toggle({
         Title = "自動保存配置",
-        Desc = "開啟後自動保存開關與速度、跳躍、攻擊範圍數值，下次注入自動套用",
+        Desc = "開啟後自動保存開關與速度、跳躍數值，下次注入自動套用",
         Value = false,
         Flag = "auto_save_config",
         Callback = function(state)
